@@ -110,20 +110,41 @@ function Invoke-Win([string[]]$VerbArgs, [int]$TimeoutMs = 60000) {
 }
 
 # ------------------------------------------------------------------ model
+function Invoke-SeeWindow([string]$title) {
+  # A named window must stay named. Never let a missing/blank title degrade
+  # into a whole-screen read: that fills the context with the covering app and
+  # makes a small model repeat the same "window" action forever.
+  if ([string]::IsNullOrWhiteSpace($title)) {
+    return @{ ok = $false; out = ''; err = 'window action requires a non-empty title' }
+  }
+  $r = Invoke-Win @('see', $title, '--behind') 30000
+  $words = 0
+  if ($r.ok -and $r.out -match 'words=(\d+)') { $words = [int]$Matches[1] }
+  if ($r.ok -and $words -gt 0) { return $r }
+  # PrintWindow can be stale/blank for some WinUI/Electron windows. Auto uses
+  # live pixels for a foreground window and PrintWindow for a covered one.
+  $auto = Invoke-Win @('see', $title) 30000
+  $autoWords = 0
+  if ($auto.ok -and $auto.out -match 'words=(\d+)') { $autoWords = [int]$Matches[1] }
+  if ($auto.ok -and $autoWords -gt 0) { return $auto }
+  if ($r.ok) { return $r }
+  return $auto
+}
+
 function Get-ScreenContext([string]$title, [int]$MaxLines = 45) {
-  $args = if ($title) { @('see', $title) } else { @('see', '--screen') }
-  $r = Invoke-Win $args 30000
+  $r = if ($title) { Invoke-SeeWindow $title } else { Invoke-Win @('see', '--screen') 30000 }
   if (-not $r.ok) { return "SCREEN: (unavailable: $($r.err))" }
   $lines = @($r.out -split "`r?`n")
   if ($lines.Count -gt $MaxLines) { $lines = $lines[0..($MaxLines - 1)] }
   return ($lines -join "`n")
 }
 
-function Invoke-Model([string]$model, [string]$system, [string]$user) {
+function Invoke-Chat([string]$model, [string]$system, [string]$user) {
   $schema = @{
     type = 'object'
     properties = @{
       thought = @{ type = 'string' }
+      answer = @{ type = 'string' }
       done = @{ type = 'boolean' }
       action = @{ type = 'string'; enum = @('see','window','find','click','type','keys','wait','uia','uia-text','launch','close','none') }
       text = @{ type = 'string' }
@@ -143,13 +164,42 @@ function Invoke-Model([string]$model, [string]$system, [string]$user) {
     stream = $false
     think = $false
     format = $schema
-    options = @{ temperature = 0; num_ctx = 8192; num_predict = 320 }
+    options = @{ temperature = 0; num_ctx = 8192; num_predict = 512 }
     keep_alive = -1
   } | ConvertTo-Json -Depth 12
   $resp = Invoke-RestMethod -Method Post -Uri "$script:Ollama/api/chat" -ContentType 'application/json' -Body $body -TimeoutSec 180
-  $txt = [string]$resp.message.content
-  $txt = ($txt -replace '^```(json)?', '' -replace '```$', '').Trim()
-  try { return $txt | ConvertFrom-Json } catch { return [pscustomobject]@{ thought = "unparseable: $txt"; done = $false; action = 'none' } }
+  return [string]$resp.message.content
+}
+
+function ConvertFrom-ModelText([string]$txt) {
+  if (-not $txt) { return $null }
+  $clean = ($txt -replace '^```(json)?', '' -replace '```\s*$', '').Trim()
+  $a = $clean.IndexOf('{')
+  if ($a -lt 0) { return $null }
+  $b = $clean.LastIndexOf('}')
+  while ($b -gt $a) {
+    try { return ($clean.Substring($a, $b - $a + 1) | ConvertFrom-Json) } catch { }
+    $b = $clean.LastIndexOf('}', $b - 1)
+  }
+  return $null
+}
+
+function Set-ModelField($obj, [string]$name, $value) {
+  if ($obj.PSObject.Properties[$name]) { $obj.$name = $value }
+  else { $obj | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force }
+}
+
+function Invoke-Model([string]$model, [string]$system, [string]$user) {
+  $txt = Invoke-Chat $model $system $user
+  $d = ConvertFrom-ModelText $txt
+  if ($d -and $d.PSObject.Properties['action']) { return $d }
+  $nudge = $user + "`n`nAnswer at once. Compact JSON only. thought: at most 15 words. Populate the field your action needs (title/word/text/key); never leave it empty."
+  $txt2 = Invoke-Chat $model $system $nudge
+  $d = ConvertFrom-ModelText $txt2
+  if ($d -and $d.PSObject.Properties['action']) { return $d }
+  $shown = if ($txt2) { $txt2 } else { $txt }
+  if ($shown.Length -gt 160) { $shown = $shown.Substring(0, 160) + '...' }
+  throw "model returned no usable JSON: $shown"
 }
 
 function Get-SystemPrompt {
@@ -159,29 +209,48 @@ Each turn you see the screen as OCR lines, each prefixed [x,y] = screen pixel of
 Call exactly one action per turn, then look again. Prefer text actions; never guess pixels.
 
 Actions (action field):
-  see             - read the whole screen (no args)
-  window          - read one window and make it the working window; set title
-  find            - find where a phrase is; set word (returns coordinates). Does not click.
-  click           - click a phrase with the real mouse; set word
-  type            - type text into the working window; set text
-  keys            - press a key combo in the working window; set key e.g. ctrl+s or enter
-  wait            - pause; set ms
-  uia             - press a control by name in the working window; set word
+  see             - read the working window if one is set, otherwise the whole screen (no args)
+  window          - read one window and make it the working window; title MUST be the exact title fragment, never empty
+  find            - find where a phrase is; word MUST be the phrase (returns coordinates). Does not click.
+  click           - click a phrase with the real mouse; word MUST be the phrase
+  type            - type text into the working window; text MUST be the exact text
+  keys            - press a key combo in the working window; key MUST be e.g. ctrl+s or enter
+  wait            - pause; ms
+  uia             - press a control by name in the working window; word MUST be the control name
   uia-text        - read the control text of the working window
-  launch          - start an app or open a path/URL; set text
+  launch          - start an app or open a path/URL; text MUST be the program/path/URL
   close           - close the working window
   none            - nothing useful to do this turn
 
 The working window is the last one you read with 'window', 'see', 'find' or 'click'.
 Do that first, then type, keys, uia and close land in it.
+A successful 'window' read already made the window the working window. Do not
+repeat 'window' for the same title; act next (type/keys/click/uia), then verify.
+Never leave the field your action needs empty. If an action returns screen text
+for the wrong window, use 'window' again with the exact title from the task.
+Finish: set done=true and put ONE short verified result sentence in answer.
+Keep thought short (at most 15 words). Never copy the screen into thought or answer.
 Set done=true only when the task is verified complete (you saw the result on screen).
-Be literal: open the thing, click the thing, type the thing, then confirm with see.
+On the final turn use action=none, done=true, and answer=<what was verified>.
+If you are still working, set done=false and give one action.
+Be literal: open the thing, click the thing, type the thing, then read the same
+window back with see/window/uia-text and finish only if the result is visible.
 "@
 }
 
 # ------------------------------------------------------------------ worker
 function Invoke-AgentWorker([string]$id) {
-  try { $meta = Read-Meta $id } catch { Write-Host "no such job: $id"; return 1 }
+  try { $meta = Read-Meta $id }
+  catch {
+    Write-Host "no such job: $id"
+    try {
+      New-Item -ItemType Directory -Force -Path (JobDir $id) | Out-Null
+      Log $id "[$id] FAILED: no such job: $id"
+      (([ordered]@{ id = $id; status = 'failed'; error = "no such job: $id"; steps = 0 }) | ConvertTo-Json) | Set-Content (Join-Path (JobDir $id) 'result.json') -Encoding UTF8
+      Set-Content -Path (Join-Path (JobDir $id) 'exit.code') -Value 1 -Encoding ASCII
+    } catch { }
+    return 1
+  }
   $meta.status = 'running'; $meta.pid = $PID; $meta.started = (Get-Date).ToString('o'); Write-Meta $meta
   $log = { param($t) Log $id $t; Say $t }
   $code = 0
@@ -196,21 +265,99 @@ function Invoke-AgentWorker([string]$id) {
     $history = New-Object System.Collections.ArrayList
     $title = ''
     $finish = $null
+    $lastSig = ''
+    $sameCount = 0
+    $invalidCount = 0
+    $lastTypedText = ''
+    $lastTypedKey = ''
+    $verifiedText = ''
+    $duplicateBlocked = 0
     for ($step = 1; $step -le $maxSteps; $step++) {
       $screen = Get-ScreenContext $title
       $ctx = "TASK: $($meta.task)`n`nSCREEN:`n$screen`n`nRECENT ACTIONS:`n" + (($history | Select-Object -Last 5) -join "`n")
+      if ($sameCount -ge 2) { $ctx += "`n`nNOTE: you repeated '$lastSig' $sameCount times. Stop repeating it: act on the window you already read next, or (only if the result is verified on screen) finish with done=true and answer=<verified result>." }
+      if ($verifiedText) { $ctx += "`n`nVERIFIED READBACK: the working window now contains '$verifiedText'. Finish now: action=none, done=true, answer=<one sentence saying the text is present>." }
+      elseif ($lastTypedText) { $ctx += "`n`nPENDING VERIFY: '$lastTypedText' was already typed and win.ps1 reported verified=yes. Next, read the same window back with see/window/uia-text. Do not type the same text again unless that readback shows it is absent." }
       $d = Invoke-Model $model $system $ctx
       $meta.steps = $step; Write-Meta $meta
       & $log ("[{0}] step {1}: {2} {3}" -f $id, $step, $d.action, $(if ($d.done) { '(done)' } else { '' }))
       & $log ("    thought: {0}" -f $d.thought)
-      if ($d.done -or $d.action -eq 'none') { $finish = $d.thought; break }
+
+      $ans = ''
+      if ($d.PSObject.Properties['answer'] -and $d.answer) { $ans = ([string]$d.answer).Trim() }
+      if ($d.done) {
+        if ($ans) { $finish = $ans; break }
+        if ($d.thought -and ([string]$d.thought).Trim()) { $finish = ([string]$d.thought).Trim(); break }
+        & $log '    (done with no answer; asking again)'
+        [void]$history.Add('- invalid: done=true but answer and thought were empty')
+        continue
+      }
+      if ($d.action -eq 'none') {
+        if ($ans) { $finish = $ans; break }
+        & $log '    (none with no answer; asking again)'
+        [void]$history.Add('- invalid: action=none, done=false, and answer was empty')
+        continue
+      }
+
+      # Small models often put the needed value in a neighbouring field. Accept
+      # the obvious alias instead of executing a blank/invalid verb.
+      if ($d.action -eq 'window' -and [string]::IsNullOrWhiteSpace([string]$d.title)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$d.word)) { Set-ModelField $d 'title' $d.word }
+        elseif (-not [string]::IsNullOrWhiteSpace([string]$d.text)) { Set-ModelField $d 'title' $d.text }
+      }
+      if ($d.action -eq 'type' -and [string]::IsNullOrWhiteSpace([string]$d.text) -and -not [string]::IsNullOrWhiteSpace([string]$d.word)) { Set-ModelField $d 'text' $d.word }
+      if ($d.action -eq 'keys' -and [string]::IsNullOrWhiteSpace([string]$d.key)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$d.text)) { Set-ModelField $d 'key' $d.text }
+        elseif (-not [string]::IsNullOrWhiteSpace([string]$d.word)) { Set-ModelField $d 'key' $d.word }
+      }
+      if ($d.action -in @('find','click','uia') -and [string]::IsNullOrWhiteSpace([string]$d.word) -and -not [string]::IsNullOrWhiteSpace([string]$d.text)) { Set-ModelField $d 'word' $d.text }
+      if ($d.action -eq 'launch' -and [string]::IsNullOrWhiteSpace([string]$d.text) -and -not [string]::IsNullOrWhiteSpace([string]$d.word)) { Set-ModelField $d 'text' $d.word }
+
+      # Conditional arguments are not in the JSON schema (it is shared by every
+      # action), so enforce them here. An empty title used to become a bare
+      # "see" and read the whole desktop; never execute an invalid action.
+      $missing = ''
+      switch ($d.action) {
+        'window' { if ([string]::IsNullOrWhiteSpace([string]$d.title)) { $missing = 'title' } }
+        'find'   { if ([string]::IsNullOrWhiteSpace([string]$d.word)) { $missing = 'word' } }
+        'click'  { if ([string]::IsNullOrWhiteSpace([string]$d.word)) { $missing = 'word' } }
+        'type'   { if ([string]::IsNullOrWhiteSpace([string]$d.text)) { $missing = 'text' } }
+        'keys'   { if ([string]::IsNullOrWhiteSpace([string]$d.key)) { $missing = 'key' } }
+        'uia'    { if ([string]::IsNullOrWhiteSpace([string]$d.word)) { $missing = 'word' } }
+        'launch' { if ([string]::IsNullOrWhiteSpace([string]$d.text)) { $missing = 'text' } }
+      }
+      if ($missing) {
+        $invalidCount++
+        & $log ("    invalid: action '{0}' requires {1}; not executed" -f $d.action, $missing)
+        [void]$history.Add(("- invalid: action '{0}' was missing {1}; supply $missing and try a different next action" -f $d.action, $missing))
+        if ($invalidCount -ge 2) { throw "model repeatedly omitted required '$missing' for action '$($d.action)'" }
+        continue
+      }
+      $invalidCount = 0
+
+      if ($d.action -eq 'type') {
+        $typeKey = "$title|$($d.text)"
+        if ($lastTypedText -and $typeKey -eq $lastTypedKey) {
+          $duplicateBlocked++
+          & $log '    duplicate: this exact text was already typed and verified in this window; not executed'
+          [void]$history.Add('- invalid: duplicate type of already-verified text; read the window back or finish')
+          if ($duplicateBlocked -ge 2) { throw "stuck: model repeatedly tried to retype already-verified text '$($d.text)'" }
+          continue
+        }
+      }
+
+      $sig = "$($d.action)|$($d.word)|$($d.text)|$($d.key)|$($d.title)"
+      if ($sig -eq $lastSig) { $sameCount++ } else { $lastSig = $sig; $sameCount = 1 }
+      if ($sameCount -ge 3) {
+        throw "stuck: model repeated action '$d.action' with the same arguments 3 times ($sig)"
+      }
 
       $r = $null
       switch ($d.action) {
-        'see'       { $r = Invoke-Win @('see', '--screen') 30000 }
-        'window'    { $title = $d.title; $r = Invoke-Win @('see', $d.title) 30000 }
-        'find'      { $r = Invoke-Win @('findtext', '--screen', $d.word) 30000 }
-        'click'     { $a = @('findtext', '--screen', $d.word, '--click'); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
+        'see'       { $r = if ($title) { Invoke-SeeWindow $title } else { Invoke-Win @('see', '--screen') 30000 } }
+        'window'    { $r = Invoke-SeeWindow $d.title; if ($r.ok -and $r.out -match "title='([^']*)'") { $title = $Matches[1] } else { $title = $d.title } }
+        'find'      { $a = if ($title) { @('findtext', '@', $d.word) } else { @('findtext', '--screen', $d.word) }; $r = Invoke-Win $a 30000 }
+        'click'     { $a = if ($title) { @('findtext', '@', $d.word, '--click') } else { @('findtext', '--screen', $d.word, '--click') }; if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
         'type'      { $a = @('type', '@', $d.text); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
         'keys'      { $a = @('keys', '@', $d.key); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
         'wait'      { Start-Sleep -Milliseconds ([int]$(if ($d.ms) { $d.ms } else { 500 })); $r = @{ ok = $true; out = 'waited' } }
@@ -224,6 +371,25 @@ function Invoke-AgentWorker([string]$id) {
       $argtxt = (@($d.word, $d.text, $d.key, $d.title) | Where-Object { $_ }) -join ' '
       [void]$history.Add(("- {0} {1} => {2}" -f $d.action, $argtxt, ($res -replace "`r?`n", ' ')))
       & $log ("    -> {0}" -f (($res -replace "`r?`n", ' ')))
+      if ($d.action -eq 'type' -and $r.ok -and $r.out -match 'verified=yes') {
+        $lastTypedText = [string]$d.text
+        $lastTypedKey = "$title|$($d.text)"
+        $verifiedText = ''
+      }
+      elseif ($d.action -in @('window','see','uia-text') -and $lastTypedText) {
+        if ($res -match [regex]::Escape($lastTypedText)) {
+          $verifiedText = $lastTypedText
+        } else {
+          # A named-window readback that does not contain the text is the one
+          # case where typing the same text again is legitimate.
+          $lastTypedText = ''
+          $lastTypedKey = ''
+          $verifiedText = ''
+        }
+      }
+    }
+    if (-not $finish) {
+      throw "incomplete: no verified answer in $maxSteps step(s)"
     }
     $meta.status = 'done'; $meta.result = $finish; $meta.finished = (Get-Date).ToString('o'); Write-Meta $meta
     (([ordered]@{ id = $id; status = 'done'; result = $finish; steps = $meta.steps }) | ConvertTo-Json) | Set-Content (Join-Path (JobDir $id) 'result.json') -Encoding UTF8
@@ -255,8 +421,10 @@ function Wait-JobDone([string]$id, [int]$timeoutSec = 300) {
 }
 
 function Start-Worker([string]$id) {
-  $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '_worker', ('"' + $id + '"'))
-  $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle Hidden -PassThru
+  # Quote both paths: the clone may live under a directory with spaces, and an
+  # unquoted -File path makes the hidden worker exit before it can log anything.
+  $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" _worker "{1}"' -f $PSCommandPath, $id
+  $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru
   $meta = Read-Meta $id; $meta.pid = $p.Id; $meta.status = 'running'; $meta.started = (Get-Date).ToString('o'); Write-Meta $meta
 }
 

@@ -12,14 +12,19 @@ Runner: `win/agent.ps1`.
 
 Each turn the agent:
 
-1. **Looks** — OCR of the whole screen (`look`) or one window (`lookwin`),
+1. **Looks** — `see --screen` for the whole desktop, or `see <window> --behind`
+   for the working window (covered windows are captured without raising them),
    every line prefixed with the screen pixel `[x,y]` of its first word.
-2. **Decides one action** — the model is schema-locked to a fixed verb list
-   (`findword`, `clickword`, `type`, `keys`, `wait`, `uia`, `launch`,
-   `state`, `close`, ...). It cannot invent verbs or free-form pixels.
-3. **Acts** through `win.ps1`.
-4. **Looks again** and repeats until it sets `done=true` (verified) or hits
-   `--max-steps`.
+2. **Decides one action** — the model is schema-locked to a fixed action list
+   (`see`, `window`, `find`, `click`, `type`, `keys`, `wait`, `uia`,
+   `uia-text`, `launch`, `close`, `none`). It cannot invent verbs or free-form
+   pixels. The runner validates the field each action needs (`title`, `word`,
+   `text`, or `key`) and never executes a blank action.
+3. **Acts** through `win.ps1` (in the working window `@` when one is set).
+4. **Looks again** and repeats until it sets `done=true` with an `answer`
+   (verified) or hits `--max-steps`. Running out of steps, repeating the same
+   action, or retyping already-verified text fails the job honestly instead of
+   reporting a false `done`.
 
 This is the same look → act → verify discipline a human uses, and it is why a
 small local model stays on the rails: it chooses *what* to do, the toolkit does
@@ -38,8 +43,9 @@ Background is the default choice when you want Vidact to keep working while you
 do something else. Start it, get a job id, and check on it whenever you like.
 
 In a background job the worker also passes `--bg` to the `type`, `keys` and
-`click` verbs, so those actions are **posted** to the target window: the window
-is never focused and the real cursor never moves. The result lines say
+`click` actions (click becomes `findtext … --click --bg`, in the working window
+when one is set), so those actions are **posted** to the target window: the
+window is never focused and the real cursor never moves. The result lines say
 `mode=bg` (for example `type=ok ... verified=yes mode=bg`), and a posted key
 that changed nothing visible is reported as `keys=delivered ... effect=none`
 instead of success. The `uia` action still uses the foreground `uia-click` verb;
@@ -119,7 +125,12 @@ and marks the job stopped.
   input, so decisions are grounded in what is actually on screen.
 - **Verified completion.** `done` is only accepted after the agent has looked
   at the result. A wrong click shows up instantly and it re-plans.
-- **Bounded.** `--max-steps` caps runaway loops; every step is logged.
+- **Guarded loops.** Missing action fields are rejected, the same action three
+  times in a row fails the job, and already-verified text is not retyped until
+  a readback shows it absent.
+- **Bounded and honest.** `--max-steps` caps runaway loops; exhausting them
+  without a verified answer records `status=failed` with an `incomplete:`
+  error. Every step is logged.
 
 ## Deterministic verb-step jobs (`jobs.ps1`)
 
