@@ -4,7 +4,7 @@
 
   One local model loop drives the proven win.ps1 verbs, with a schema-locked
   tool choice so a small model cannot hallucinate verbs, plus screen truth
-  (look / lookwin) every turn.  Foreground streams here; background detaches
+  (see / ocr) every turn.  Foreground streams here; background detaches
   into a hidden worker and never steals focus.
 
   Usage
@@ -60,24 +60,58 @@ function Log([string]$id, [string]$line) {
 }
 
 # ------------------------------------------------------------------ win.ps1
-function Invoke-Win([string[]]$VerbArgs, [int]$TimeoutMs = 60000) {
+# One win.ps1 session per agent: every verb runs in one PowerShell process,
+# and the window one verb picked is reused by the next with '@'.
+$script:Session = $null
+
+function Start-Session {
+  if ($script:Session) { return }
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = 'powershell.exe'
-  $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f $script:WinPs1, (($VerbArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ')
+  $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" --session' -f $script:WinPs1
+  $psi.RedirectStandardInput = $true
   $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
-  $p = [System.Diagnostics.Process]::Start($psi)
-  if (-not $p.WaitForExit($TimeoutMs)) { try { $p.Kill() } catch {}; return @{ ok = $false; out = ''; err = 'timeout' } }
-  $out = $p.StandardOutput.ReadToEnd()
-  $err = $p.StandardError.ReadToEnd()
-  return @{ ok = ($p.ExitCode -eq 0); out = $out.Trim(); err = $err.Trim() }
+  $script:Session = [System.Diagnostics.Process]::Start($psi)
+  # Skip the banner and any start-up text.
+  while ($true) {
+    $l = $script:Session.StandardOutput.ReadLine()
+    if ($null -eq $l -or $l -eq '__READY__') { break }
+  }
+}
+
+function Stop-Session {
+  if (-not $script:Session) { return }
+  try { $script:Session.StandardInput.WriteLine('quit'); $script:Session.StandardInput.Flush() } catch { }
+  try { [void]$script:Session.WaitForExit(2000) } catch { }
+  try { if (-not $script:Session.HasExited) { $script:Session.Kill() } } catch { }
+  $script:Session = $null
+}
+
+function Invoke-Win([string[]]$VerbArgs, [int]$TimeoutMs = 60000) {
+  Start-Session
+  $line = ($VerbArgs | ForEach-Object { if ([string]$_ -match '[\s"]') { '"' + [string]$_ + '"' } else { [string]$_ } }) -join ' '
+  # A command is one line. Use keys for Enter.
+  $line = $line -replace "`r?`n", ' '
+  $script:Session.StandardInput.WriteLine($line)
+  $script:Session.StandardInput.Flush()
+  $out = New-Object System.Collections.Generic.List[string]
+  while ($true) {
+    $l = $script:Session.StandardOutput.ReadLine()
+    if ($null -eq $l) { break }
+    if ($l -eq '__END__') { break }
+    $out.Add($l)
+  }
+  if ($out.Count -gt 0 -and $out[0].StartsWith('__ERR ')) {
+    return @{ ok = $false; out = ''; err = $out[0].Substring(6) }
+  }
+  return @{ ok = $true; out = ($out -join "`n").Trim(); err = '' }
 }
 
 # ------------------------------------------------------------------ model
 function Get-ScreenContext([string]$title, [int]$MaxLines = 45) {
-  $args = if ($title) { @('lookwin', $title) } else { @('look') }
+  $args = if ($title) { @('see', $title) } else { @('see', '--screen') }
   $r = Invoke-Win $args 30000
   if (-not $r.ok) { return "SCREEN: (unavailable: $($r.err))" }
   $lines = @($r.out -split "`r?`n")
@@ -91,12 +125,11 @@ function Invoke-Model([string]$model, [string]$system, [string]$user) {
     properties = @{
       thought = @{ type = 'string' }
       done = @{ type = 'boolean' }
-      action = @{ type = 'string'; enum = @('look','lookwin','findword','clickword','type','keys','wait','uia','uia-text','launch','state','close','none') }
+      action = @{ type = 'string'; enum = @('see','window','find','click','type','keys','wait','uia','uia-text','launch','close','none') }
       text = @{ type = 'string' }
       word = @{ type = 'string' }
       key = @{ type = 'string' }
       title = @{ type = 'string' }
-      state = @{ type = 'string' }
       ms = @{ type = 'integer' }
     }
     required = @('thought','done','action')
@@ -126,22 +159,23 @@ Each turn you see the screen as OCR lines, each prefixed [x,y] = screen pixel of
 Call exactly one action per turn, then look again. Prefer text actions; never guess pixels.
 
 Actions (action field):
-  look            - read the whole screen (no args)
-  lookwin         - read one window; set title
-  findword        - find where a phrase is; set word (returns coordinates). Does not click.
-  clickword       - click a phrase on screen; set word
-  type            - type text into the focused window; set text
-  keys            - press a key combo; set key e.g. ctrl+s or enter
+  see             - read the whole screen (no args)
+  window          - read one window and make it the working window; set title
+  find            - find where a phrase is; set word (returns coordinates). Does not click.
+  click           - click a phrase with the real mouse; set word
+  type            - type text into the working window; set text
+  keys            - press a key combo in the working window; set key e.g. ctrl+s or enter
   wait            - pause; set ms
-  uia             - drive a UI control by name; set word
-  uia-text        - read a window's control text; set title
+  uia             - press a control by name in the working window; set word
+  uia-text        - read the control text of the working window
   launch          - start an app or open a path/URL; set text
-  state           - set a window state; set title and state (min|max|normal)
-  close           - close a window; set title
+  close           - close the working window
   none            - nothing useful to do this turn
 
+The working window is the last one you read with 'window', 'see', 'find' or 'click'.
+Do that first, then type, keys, uia and close land in it.
 Set done=true only when the task is verified complete (you saw the result on screen).
-Be literal: open the thing, click the thing, type the thing, then confirm with look.
+Be literal: open the thing, click the thing, type the thing, then confirm with see.
 "@
 }
 
@@ -170,18 +204,17 @@ function Invoke-AgentWorker([string]$id) {
 
       $r = $null
       switch ($d.action) {
-        'look'      { $r = Invoke-Win @('look') 30000 }
-        'lookwin'   { $title = $d.title; $r = Invoke-Win @('lookwin', $d.title) 30000 }
-        'findword'  { $r = Invoke-Win @('findword', $d.word) 30000 }
-        'clickword' { $r = Invoke-Win @('clickword', $d.word) 30000 }
-        'type'      { $r = Invoke-Win @('type', $d.text) 30000 }
-        'keys'      { $r = Invoke-Win ($d.key -split '\s+') 30000 }
+        'see'       { $r = Invoke-Win @('see', '--screen') 30000 }
+        'window'    { $title = $d.title; $r = Invoke-Win @('see', $d.title) 30000 }
+        'find'      { $r = Invoke-Win @('findtext', '--screen', $d.word) 30000 }
+        'click'     { $r = Invoke-Win @('findtext', '--screen', $d.word, '--click') 30000 }
+        'type'      { $r = Invoke-Win @('type', '@', $d.text) 30000 }
+        'keys'      { $r = Invoke-Win @('keys', '@', $d.key) 30000 }
         'wait'      { Start-Sleep -Milliseconds ([int]$(if ($d.ms) { $d.ms } else { 500 })); $r = @{ ok = $true; out = 'waited' } }
-        'uia'       { $r = Invoke-Win @('uia', $d.word) 30000 }
-        'uia-text'  { $r = Invoke-Win @('uia-text', $d.title) 30000 }
+        'uia'       { $r = Invoke-Win @('uia-click', '@', $d.word) 30000 }
+        'uia-text'  { $r = Invoke-Win @('uia-text', '@') 30000 }
         'launch'    { try { Start-Process $d.text; $r = @{ ok = $true; out = "launched $($d.text)" } } catch { $r = @{ ok = $false; out = ''; err = "$_" } } }
-        'state'     { $title = $d.title; $r = Invoke-Win @('state', $d.title, $d.state) 30000 }
-        'close'     { $r = Invoke-Win @('close', $d.title) 30000 }
+        'close'     { $r = Invoke-Win @('close', '@') 30000 }
         default     { $r = @{ ok = $false; out = ''; err = "unknown action $($d.action)" } }
       }
       $res = if ($r.ok) { $r.out } else { 'ERR: ' + $r.err }
@@ -199,6 +232,7 @@ function Invoke-AgentWorker([string]$id) {
     (([ordered]@{ id = $id; status = 'failed'; error = "$_"; steps = $meta.steps }) | ConvertTo-Json) | Set-Content (Join-Path (JobDir $id) 'result.json') -Encoding UTF8
     & $log "[$id] FAILED: $_"
   }
+  Stop-Session
   # child writes its own exit code (Start-Process -PassThru ExitCode is unreliable in PS 5.1)
   Set-Content -Path (Join-Path (JobDir $id) 'exit.code') -Value $code -Encoding ASCII
   return $code

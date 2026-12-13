@@ -60,8 +60,28 @@ function Test-Match {
     return $Win.Title.IndexOf($Selector, [StringComparison]::OrdinalIgnoreCase) -ge 0
 }
 
+# The last window a verb resolved. '@' (or 'last') names it again, so one
+# handle serves many commands without a new lookup.
+$script:lastWin = $null
+
+function Test-LastSelector {
+    param([string]$Selector)
+    return ($Selector -eq '@' -or $Selector -eq 'last')
+}
+
+function Get-LastTarget {
+    if (-not $script:lastWin) {
+        throw "Refused: no window to reuse yet. Name a window once, then use @ for the same window."
+    }
+    if (-not [WindowCtl.Ctrl]::Exists($script:lastWin.Hwnd)) {
+        throw "Refused: 0x$($script:lastWin.Hwnd.ToString('X')) is gone. Name a window again."
+    }
+    return $script:lastWin
+}
+
 function Find-Target {
     param([string]$Selector, [bool]$IncludeHidden = $false, [switch]$First)
+    if (Test-LastSelector $Selector) { return Get-LastTarget }
     if (-not $Selector) { throw 'No window selector given. Use a title part, 0xHWND, pid:1234, proc:notepad or class:Notepad.' }
     $matches = @(Get-Windows -IncludeHidden $IncludeHidden | Where-Object { Test-Match -Win $_ -Selector $Selector })
     if ($matches.Count -eq 0) { throw "No window matched '$Selector'." }
@@ -71,6 +91,7 @@ function Find-Target {
     }
     $best = $matches | Where-Object { -not $_.Minimized } | Select-Object -First 1
     if (-not $best) { $best = $matches[0] }
+    $script:lastWin = $best
     return $best
 }
 
@@ -138,8 +159,8 @@ function Get-UiaRows {
 }
 
 function Find-UiaElement {
-    param([long]$Hwnd, [string]$Name)
-    $root = Get-UiaRoot -Hwnd $Hwnd
+    param([long]$Hwnd, [string]$Name, $Parent)
+    $root = if ($Parent) { $Parent } else { Get-UiaRoot -Hwnd $Hwnd }
     if (-not $root) { return $null }
     $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
         [System.Windows.Automation.Condition]::TrueCondition)
@@ -164,25 +185,93 @@ function Find-UiaElement {
     return $containsOff
 }
 
+function Get-UiaParent {
+    param($Element)
+    try { return [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($Element) }
+    catch { return $null }
+}
+
+# A name search can land on the text inside a tab. Climb to the control that
+# holds children, so a child search can find the button beside the text.
+function Get-UiaContainer {
+    param($Element)
+    $el = $Element
+    for ($i = 0; $i -lt 3; $i++) {
+        try { $child = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetFirstChild($el) }
+        catch { $child = $null }
+        if ($child) { return $el }
+        $el = Get-UiaParent -Element $el
+        if (-not $el) { break }
+    }
+    return $Element
+}
+
+# A point inside one control, or $null when Windows gives no usable box.
+function Get-UiaClickPoint {
+    param($Element)
+    try {
+        $r = $Element.Current.BoundingRectangle
+        if (-not [double]::IsInfinity($r.X) -and $r.Width -gt 2 -and $r.Height -gt 2) {
+            return @([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
+        }
+    } catch { }
+    try {
+        $pt = $Element.GetClickablePoint()
+        return @([int]$pt.X, [int]$pt.Y)
+    } catch { }
+    return $null
+}
+
+# Click a control no pattern can press. A hidden control appears on hover,
+# so hover the parent first, then read the box again.
+function Click-UiaElement {
+    param($Element)
+    $offscreen = $false
+    try { $offscreen = $Element.Current.IsOffscreen } catch { }
+    $pt = $null
+    $parent = Get-UiaParent -Element $Element
+    if ($offscreen -and $parent) {
+        $pp = Get-UiaClickPoint -Element $parent
+        if ($pp) {
+            [void][WindowCtl.Ctrl]::Hover($pp[0], $pp[1])
+            Start-Sleep -Milliseconds 400
+        }
+        $pt = Get-UiaClickPoint -Element $Element
+    } else {
+        $pt = Get-UiaClickPoint -Element $Element
+    }
+    if (-not $pt) { return '' }
+    if (-not [WindowCtl.Ctrl]::ClickScreen($pt[0], $pt[1])) { return '' }
+    return "$($pt[0]),$($pt[1])"
+}
+
+# Press one control. Returns how it was done, or '' when nothing worked.
+# Each pattern test is guarded: a pattern that this .NET does not know must not
+# stop the later ones.
 function Invoke-UiaElement {
     param($Element)
     $pattern = $null
-    if ($Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-        $pattern.Invoke()
-        return $true
-    }
-    if ($Element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
-        $pattern.Select()
-        return $true
-    }
     try {
-        $r = $Element.Current.BoundingRectangle
-        if ($r.Width -le 0 -or $r.Height -le 0) { return $false }
-        $x = [int]($r.X + $r.Width / 2)
-        $y = [int]($r.Y + $r.Height / 2)
-        [void][WindowCtl.Ctrl]::ClickScreen($x, $y)
-        return $true
-    } catch { return $false }
+        if ($Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+            $pattern.Invoke()
+            return 'invoked'
+        }
+    } catch { }
+    try {
+        if ($Element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+            $pattern.Select()
+            return 'selected'
+        }
+    } catch { }
+    try {
+        if ($Element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+            $pattern.Toggle()
+            return 'toggled'
+        }
+    } catch { }
+    $at = Click-UiaElement -Element $Element
+    if ($at) { return "clicked at=$at" }
+    return ''
 }
 
 function Get-UiaText {
@@ -453,7 +542,7 @@ function Show-ScreenText {
     $words = 0
     foreach ($l in $lines) { $words += $l.Words.Count }
     $sw.Stop()
-    Write-Output ("look screen=" + $vs.Width + "x" + $vs.Height + " lines=" + $lines.Count + " words=" + $words + " scale=$($script:lastOcrScale) ms=$($sw.ElapsedMilliseconds)")
+    Write-Output ("see screen=" + $vs.Width + "x" + $vs.Height + " lines=" + $lines.Count + " words=" + $words + " scale=$($script:lastOcrScale) ms=$($sw.ElapsedMilliseconds)")
     foreach ($line in $lines) {
         if ($line.Words.Count -eq 0) { continue }
         $first = $line.Words[0]
@@ -468,49 +557,12 @@ function Show-WindowText {
     $words = 0
     foreach ($l in $lines) { $words += $l.Words.Count }
     $sw.Stop()
-    Write-Output ("look hwnd=0x" + $Win.Hwnd.ToString('X') + " title='" + $Win.Title + "' lines=" + $lines.Count + " words=" + $words + " scale=$($script:lastOcrScale) ms=$($sw.ElapsedMilliseconds)")
+    Write-Output ("see hwnd=0x" + $Win.Hwnd.ToString('X') + " title='" + $Win.Title + "' lines=" + $lines.Count + " words=" + $words + " scale=$($script:lastOcrScale) ms=$($sw.ElapsedMilliseconds)")
     foreach ($line in $lines) {
         if ($line.Words.Count -eq 0) { continue }
         $first = $line.Words[0]
         Write-Output ("[" + $first.X + "," + $first.Y + "] " + $line.Text)
     }
-}
-
-function Invoke-FindText {
-    param([string]$Needle, [bool]$Click, $Win)
-    $target = $null
-    $where = ''
-    if ($Win) {
-        $hit = Find-TextInLines -Lines (Get-OcrWords -Hwnd $Win.Hwnd) -Needle $Needle
-        $target = $Win
-        $where = "in window 0x$($Win.Hwnd.ToString('X'))"
-    } else {
-        # Look at the whole screen first. If the phrase is split by an
-        # overlapping window, fall back to reading each window on its own.
-        $hit = $null
-        try { $hit = Find-TextInLines -Lines (Get-OcrScreen) -Needle $Needle } catch {}
-        $where = 'on the screen'
-        if (-not $hit) {
-            foreach ($cand in @(Get-Windows | Select-Object -First 16)) {
-                try {
-                    $h = Find-TextInLines -Lines (Get-OcrWords -Hwnd $cand.Hwnd) -Needle $Needle
-                    if ($h) { $hit = $h; $target = $cand; $where = "in window '$($cand.Title)'"; break }
-                } catch {}
-            }
-        }
-    }
-    if (-not $hit) { throw "Text '$Needle' was not found $where." }
-    if (-not $Click) {
-        return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) $where"
-    }
-    if ($target) {
-        [void][WindowCtl.Ctrl]::Focus($target.Hwnd)
-        Start-Sleep -Milliseconds 150
-    }
-    if (-not [WindowCtl.Ctrl]::ClickScreen($hit.X, $hit.Y)) {
-        return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=failed"
-    }
-    return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=ok cursor=$([WindowCtl.Ctrl]::CursorPosition()) $where"
 }
 
 function Test-ExplicitSelector {
@@ -522,23 +574,44 @@ function Test-ExplicitSelector {
     return $false
 }
 
-# Typing and clicking need a window named exactly, or an explicit --force.
-function Assert-Explicit {
-    param([string]$Selector, [string]$Verb, [bool]$Force)
-    if ($Force) { return }
-    if (Test-ExplicitSelector $Selector) { return }
-    throw "Refused: '$Verb' needs one exact window. Use 0xHWND or pid:1234, or add --force. Selector was '$Selector'."
-}
-
 function Get-WindowTextSafe {
     param([long]$Hwnd)
     try { return (Get-UiaText -Hwnd $Hwnd) } catch { return '' }
+}
+
+# Typing, clicking and closing need one window that the command names by handle
+# or process. A title part is refused, and so is any selector that fits more
+# than one window: that is how a command lands on a window you did not mean.
+function Get-NamedTarget {
+    param([string]$Selector, [string]$Verb, [bool]$Force)
+    if (Test-LastSelector $Selector) {
+        $last = Get-LastTarget
+        Assert-Actable -Win $last -Force $Force
+        return $last
+    }
+    if (-not $Selector) { throw "Give a window for '$Verb': 0xHWND, hwnd:0x..., or pid:N." }
+    if ($Force) {
+        return Get-ActionTarget -Selector $Selector -First -Force
+    }
+    if (-not (Test-ExplicitSelector $Selector)) {
+        throw "Refused: '$Verb' needs the window you mean. Use 0xHWND, hwnd:0x..., or pid:N. A title part like '$Selector' can land on a window you did not mean. Add --force only if you mean it."
+    }
+    $hits = @(Get-Windows | Where-Object { Test-Match -Win $_ -Selector $Selector })
+    if ($hits.Count -eq 0) { throw "No window matched '$Selector'." }
+    if ($hits.Count -gt 1) {
+        $lines = ($hits | ForEach-Object { '    ' + $_.Line() }) -join "`n"
+        throw "Refused: '$Selector' fits $($hits.Count) windows, so nothing was done. Name one with 0xHWND.`n$lines"
+    }
+    Assert-Actable -Win $hits[0] -Force $false
+    $script:lastWin = $hits[0]
+    return $hits[0]
 }
 
 function Get-ActionTarget {
     param([string]$Selector, [switch]$First, [switch]$Force)
     $w = Find-Target -Selector $Selector -First:$First
     Assert-Actable -Win $w -Force:$Force
+    $script:lastWin = $w
     return $w
 }
 
@@ -707,7 +780,7 @@ function Invoke-Elevated {
 function Invoke-Verb {
     param([string[]]$ArgList)
 
-                if ($ArgList.Count -eq 0) { throw 'Give a verb: list, active, find, focus, type, keys, click, rect, move, min, max, restore, close, shot, wait, run, clip-get, clip-set, see, look, lookwin, findword, clickword, ocr, uia, uia-text, uia-click, uia-set, elevate.' }
+                if ($ArgList.Count -eq 0) { throw 'Give a verb: list, active, find, focus, type, keys, click, rect, move, state, close, shot, wait, see, ocr, findtext, run, uia, uia-text, uia-click, uia-set, elevate.' }
 
     $verb = $ArgList[0].ToLowerInvariant()
     $rest = @()
@@ -753,8 +826,7 @@ function Invoke-Verb {
             return "focus=$ok 0x$($w.Hwnd.ToString('X')) $($w.Title)"
         }
         'type' {
-            Assert-Explicit -Selector $rest[0] -Verb 'type' -Force $force
-            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $w = Get-NamedTarget -Selector $rest[0] -Verb 'type' -Force $force
             # 12 ms between keys: fast, and no dropped characters in Notepad and Explorer.
             # 12 ms between keys: fast, and no dropped characters in Notepad and Explorer.
             $delay = 12
@@ -766,29 +838,40 @@ function Invoke-Verb {
             $text = ($parts -join ' ')
             if (-not $text) { throw 'Give the text to type.' }
             $before = Get-WindowTextSafe -Hwnd $w.Hwnd
+            $how = 'input'
             if (-not [WindowCtl.Ctrl]::TypeText($w.Hwnd, $text, $delay)) {
-                return "type=failed 0x$($w.Hwnd.ToString('X'))"
+                # Another app holds the foreground. Type into the window's own
+                # control instead of giving up.
+                if (-not [WindowCtl.Ctrl]::TypeTextDirect($w.Hwnd, $text)) {
+                    return "type=failed 0x$($w.Hwnd.ToString('X'))"
+                }
+                $how = 'posted'
             }
             Start-Sleep -Milliseconds 250
             $after = Get-WindowTextSafe -Hwnd $w.Hwnd
             if ($after.Length -gt 0 -and $after.Contains($text.Trim())) {
-                return "type=ok 0x$($w.Hwnd.ToString('X')) chars=$($text.Length) verified=yes"
+                return "type=ok 0x$($w.Hwnd.ToString('X')) chars=$($text.Length) verified=yes how=$how"
             }
             $proof = if ($after -ne $before) { 'verified=changed' } else { 'verified=no' }
             $status = if ($after -ne $before) { 'ok' } else { 'sent' }
-            return "type=$status 0x$($w.Hwnd.ToString('X')) chars=$($text.Length) $proof"
+            return "type=$status 0x$($w.Hwnd.ToString('X')) chars=$($text.Length) $proof how=$how"
         }
         'keys' {
-            if ($rest.Count -lt 2) { throw 'Give a window and the keys, for example: keys Notepad "^s"' }
-            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            if ($rest.Count -lt 2) { throw 'Give a window and the keys, for example: keys 0x1A2B "^s"' }
+            $w = Get-NamedTarget -Selector $rest[0] -Verb 'keys' -Force $force
             $keys = ($rest[1..($rest.Count - 1)] -join ' ')
             $hex = '0x' + $w.Hwnd.ToString('X')
 
             # A key press reaches the window only when that window holds the keyboard
             # focus. SendInput sends to the focused thread, so check the focus first.
-            [void][WindowCtl.Ctrl]::Focus($w.Hwnd)
-            Start-Sleep -Milliseconds 200
-            $fg = [WindowCtl.Ctrl]::Foreground()
+            # Another app can take the foreground back, so try three times.
+            $fg = 0
+            for ($try = 1; $try -le 3; $try++) {
+                [void][WindowCtl.Ctrl]::Focus($w.Hwnd)
+                Start-Sleep -Milliseconds 200
+                $fg = [WindowCtl.Ctrl]::Foreground()
+                if ($fg -eq $w.Hwnd) { break }
+            }
             if ($fg -ne $w.Hwnd) {
                 $who = [WindowCtl.Ctrl]::Get($fg)
                 $name = if ($who) { "'$($who.Title)'" } else { 'none' }
@@ -833,8 +916,7 @@ function Invoke-Verb {
             return "keys=delivered $hex keys=$keys focus=0x$($focus.ToString('X')) effect=none (key reached the window, but nothing visible changed)"
         }
         'click' {
-            Assert-Explicit -Selector $rest[0] -Verb 'click' -Force $force
-            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $w = Get-NamedTarget -Selector $rest[0] -Verb 'click' -Force $force
             $x = [int]$rest[1]
             $y = [int]$rest[2]
             $cursor = $rest -contains '--cursor'
@@ -876,24 +958,8 @@ function Invoke-Verb {
             $status = if ($moved -and $sized) { 'ok' } else { 'differs' }
             return "move=$status rect=$($now.Left),$($now.Top) $($now.Width)x$($now.Height) 0x$($w.Hwnd.ToString('X'))"
         }
-        'state' {
-            if ($rest.Count -lt 2) { throw 'Give a window and a state: min, max or normal.' }
-            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
-            $want = $rest[1].ToLowerInvariant()
-            switch ($want) {
-                'min' { [void][WindowCtl.Ctrl]::Minimize($w.Hwnd) }
-                'max' { [void][WindowCtl.Ctrl]::Maximize($w.Hwnd) }
-                'normal' { [void][WindowCtl.Ctrl]::Restore($w.Hwnd) }
-                default { throw "Unknown state '$want'. Use min, max or normal." }
-            }
-            Start-Sleep -Milliseconds 200
-            $now = [WindowCtl.Ctrl]::Get($w.Hwnd)
-            $actual = if ($now.Minimized) { 'min' } elseif ($now.Maximized) { 'max' } else { 'normal' }
-            $status = if ($actual -eq $want) { 'ok' } else { 'differs' }
-            return "state=$status now=$actual 0x$($w.Hwnd.ToString('X'))"
-        }
         'close' {
-            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $w = Get-NamedTarget -Selector $rest[0] -Verb 'close' -Force $force
             [void][WindowCtl.Ctrl]::Close($w.Hwnd)
             $closed = $false
             for ($i = 0; $i -lt 10; $i++) {
@@ -936,55 +1002,20 @@ function Invoke-Verb {
             throw "No window matched '$selector' in $seconds seconds."
         }
         'see' {
-            # One look at the PC. Prints every visible line with the screen
-            # coordinate of its first word, so a model can read and then click.
-            $selector = @($rest | Where-Object { $_ -and $_ -ne '--screen' } | Select-Object -First 1)
-            if (($rest -contains '--screen') -or ($selector.Count -eq 0)) {
+            # One look. Prints every line with the screen position of its first
+            # word, so it can be read and then clicked. --screen reads the whole
+            # desktop; --behind reads a covered window without raising it.
+            $screen = ($rest -contains '--screen')
+            $behind = ($rest -contains '--behind')
+            $sel = @($rest | Where-Object { $_ -and $_ -ne '--screen' -and $_ -ne '--behind' } | Select-Object -First 1)
+            if ($screen -or $sel.Count -eq 0) {
                 Show-ScreenText
                 return
             }
-            $w = Get-ActionTarget -Selector $selector[0] -First:$first -Force:$force
-            Show-WindowText -Win $w
-            return
-        }
-        'look' {
-            # No flags: look at the whole screen.
-            Show-ScreenText
-            return
-        }
-        'lookwin' {
-            # Look at one window. --behind reads it while it stays covered.
-            if ($rest.Count -lt 1) { throw 'Give a window, for example: lookwin Notepad' }
-            $mode = if ($rest -contains '--behind') { 'behind' } else { 'auto' }
-            $sel = @($rest | Where-Object { $_ -ne '--behind' })
             $w = Get-ActionTarget -Selector $sel[0] -First:$first -Force:$force
+            $mode = if ($behind) { 'behind' } else { 'auto' }
             Show-WindowText -Win $w -Mode $mode
             return
-        }
-        'findword' {
-            # No flags: find words on the whole screen.
-            $needle = ($rest -join ' ')
-            if (-not $needle) { throw 'Give the words to find, for example: findword Save as' }
-            return (Invoke-FindText -Needle $needle -Click $false)
-        }
-        'clickword' {
-            # No flags: find words on the whole screen and click them.
-            $needle = ($rest -join ' ')
-            if (-not $needle) { throw 'Give the words to click, for example: clickword Save as' }
-            return (Invoke-FindText -Needle $needle -Click $true)
-        }
-        'findwordwin' {
-            # No flags: find words inside one window, then optionally click.
-            if ($rest.Count -lt 2) { throw 'Give a window and the words, for example: findwordwin Notepad Save as' }
-            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
-            $needle = ($rest[1..($rest.Count - 1)] -join ' ')
-            return (Invoke-FindText -Needle $needle -Click $false -Win $w)
-        }
-        'clickwordwin' {
-            if ($rest.Count -lt 2) { throw 'Give a window and the words, for example: clickwordwin Notepad Save as' }
-            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
-            $needle = ($rest[1..($rest.Count - 1)] -join ' ')
-            return (Invoke-FindText -Needle $needle -Click $true -Win $w)
         }
         'ocr' {
             # Read text from a window, a covered window, a piece of the screen,
@@ -1051,7 +1082,9 @@ function Invoke-Verb {
                 }
                 return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=ok cursor=$([WindowCtl.Ctrl]::CursorPosition())"
             }
-            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            # A click by found text is still a click: it needs a named window.
+            if ($click) { $w = Get-NamedTarget -Selector $rest[0] -Verb 'findtext --click' -Force $force }
+            else { $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force }
             $lines = Get-OcrWords -Hwnd $w.Hwnd
             $hit = Find-TextInLines -Lines $lines -Needle $needle
             if (-not $hit) { throw "Text '$needle' was not found in that window." }
@@ -1071,18 +1104,6 @@ function Invoke-Verb {
             $p = Start-Process $what -PassThru
             return "run=ok pid=$($p.Id) $what"
         }
-        'clip-get' {
-            Add-Type -AssemblyName System.Windows.Forms
-            return [System.Windows.Forms.Clipboard]::GetText()
-        }
-        'clip-set' {
-            Add-Type -AssemblyName System.Windows.Forms
-            $text = ($rest -join ' ')
-            [System.Windows.Forms.Clipboard]::SetText($text)
-            $back = [System.Windows.Forms.Clipboard]::GetText()
-            $status = if ($back -eq $text) { 'ok' } else { 'differs' }
-            return "clip-set=$status chars=$($text.Length)"
-        }
         'uia' {
             $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
             $max = 60
@@ -1098,18 +1119,79 @@ function Invoke-Verb {
             return "uia-text chars=$($text.Length)"
         }
         'uia-click' {
-            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
-            $name = ($rest[1..($rest.Count - 1)] -join ' ')
-            $hit = Find-UiaElement -Hwnd $w.Hwnd -Name $name
-            if (-not $hit) { throw "No control named '$name' in that window." }
-            if (-not (Invoke-UiaElement -Element $hit)) {
-                return "uia-click=failed name=$($hit.Current.Name)"
+            # --inside <parent name> searches inside one control only. That is how
+            # you reach a button that hides until its parent is active or hovered.
+            $w = Get-NamedTarget -Selector $rest[0] -Verb 'uia-click' -Force $force
+            $inName = $null
+            $parts = New-Object System.Collections.ArrayList
+            for ($i = 1; $i -lt $rest.Count; $i++) {
+                if ($rest[$i] -eq '--inside') {
+                    if ($i + 1 -ge $rest.Count) { throw 'Give a control name after --inside.' }
+                    $i++
+                    $inName = $rest[$i]
+                    continue
+                }
+                [void]$parts.Add($rest[$i])
             }
-            return "uia-click=invoked name=$($hit.Current.Name) type=$($hit.Current.ControlType.ProgrammaticName)"
+            $name = ($parts -join ' ')
+            if (-not $name) { throw 'Give a control name, for example: uia-click Notepad "Close Tab" --inside "notes.txt"' }
+
+            $parentEl = $null
+            if ($inName) {
+                $parentEl = Find-UiaElement -Hwnd $w.Hwnd -Name $inName
+                if (-not $parentEl) { throw "No control named '$inName' in that window." }
+                $parentEl = Get-UiaContainer -Element $parentEl
+            }
+            $hit = Find-UiaElement -Hwnd $w.Hwnd -Name $name -Parent $parentEl
+
+            [void][WindowCtl.Ctrl]::Focus($w.Hwnd)
+            Start-Sleep -Milliseconds 200
+
+            if (-not $hit -and $parentEl) {
+                # A tab shows its close button only while it is the active tab.
+                $sel = $null
+                if ($parentEl.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sel)) {
+                    try {
+                        $sel.Select()
+                        Start-Sleep -Milliseconds 450
+                        if (-not [WindowCtl.Ctrl]::Exists($w.Hwnd)) {
+                            $w = Find-Target -Selector "pid:$($w.Pid)" -First
+                        }
+                        $parentEl = Find-UiaElement -Hwnd $w.Hwnd -Name $inName
+                        if ($parentEl) {
+                            $parentEl = Get-UiaContainer -Element $parentEl
+                            $hit = Find-UiaElement -Hwnd $w.Hwnd -Name $name -Parent $parentEl
+                        }
+                    } catch { }
+                }
+            }
+            if (-not $hit) { throw "No control named '$name' in that window." }
+            $type = $hit.Current.ControlType.ProgrammaticName -replace 'ControlType\.', ''
+
+            # No guessing clicks: a blind click can press the wrong control.
+            $how = Invoke-UiaElement -Element $hit
+            if (-not $how) {
+                return "uia-click=failed name=$name type=$type (no pattern works and no safe place to click)"
+            }
+            Start-Sleep -Milliseconds 500
+            if (-not [WindowCtl.Ctrl]::Exists($w.Hwnd)) {
+                return "uia-click=ok name=$name type=$type how=$how window_closed=yes"
+            }
+            if ($inName) {
+                # With --inside, the proof is that the parent went away.
+                $parentAfter = Find-UiaElement -Hwnd $w.Hwnd -Name $inName
+                if (-not $parentAfter) { return "uia-click=ok name=$name type=$type how=$how parent_gone=yes" }
+                $after = Find-UiaElement -Hwnd $w.Hwnd -Name $name -Parent (Get-UiaContainer -Element $parentAfter)
+                $gone = if (-not $after) { 'gone=yes' } else { 'gone=no' }
+                return "uia-click=ok name=$name type=$type how=$how $gone"
+            }
+            $after = Find-UiaElement -Hwnd $w.Hwnd -Name $name
+            $gone = if (-not $after) { 'gone=yes' } else { 'gone=no' }
+            return "uia-click=ok name=$name type=$type how=$how $gone"
         }
         'uia-set' {
             if ($rest.Count -lt 3) { throw 'Give a window, a control name and a value.' }
-            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $w = Get-NamedTarget -Selector $rest[0] -Verb 'uia-set' -Force $force
             $name = $rest[1]
             $value = ($rest[2..($rest.Count - 1)] -join ' ')
             $hit = Find-UiaElement -Hwnd $w.Hwnd -Name $name
@@ -1138,7 +1220,7 @@ function Invoke-Verb {
             return (Invoke-Elevated -ArgList $rawRest)
         }
         default {
-            throw "Unknown verb '$verb'. Use: list, active, find, focus, type, keys, click, rect, move, state, close, shot, wait, see, look, lookwin, findword, clickword, findwordwin, clickwordwin, ocr, findtext, run, clip-get, clip-set, uia, uia-text, uia-click, uia-set, elevate."
+            throw "Unknown verb '$verb'. Use: list, active, find, focus, type, keys, click, rect, move, state, close, shot, wait, see, ocr, findtext, run, uia, uia-text, uia-click, uia-set, elevate."
         }
     }
 }
@@ -1158,6 +1240,33 @@ if ($argv.Count -gt 0 -and $argv[0] -eq '--batch') {
         if ($t.StartsWith('#')) { continue }
         $n++
         Write-Output ("[" + $n + "] " + (Invoke-Verb -ArgList (Split-ArgLine -Line $t)))
+    }
+    return
+}
+
+# ---- session mode ---------------------------------------------------------
+# One PowerShell process, many verbs. Read a command line, run it, print the
+# result, then print __END__ so the caller knows the answer is complete.
+# The window handle and the compiled code stay loaded between commands.
+if ($argv.Count -gt 0 -and $argv[0] -eq '--session') {
+    # The banner and any start-up text is skipped by the caller up to this line.
+    Write-Output '__READY__'
+    [Console]::Out.Flush()
+    while ($true) {
+        $line = [Console]::In.ReadLine()
+        if ($null -eq $line) { break }
+        $t = $line.Trim()
+        if ($t.Length -eq 0 -or $t.StartsWith('#')) { continue }
+        if ($t -eq 'quit' -or $t -eq 'exit') { break }
+        try {
+            $out = Invoke-Verb -ArgList (Split-ArgLine -Line $t)
+            if ($null -ne $out) { Write-Output (($out | ForEach-Object { [string]$_ }) -join "`n") }
+        }
+        catch {
+            Write-Output ('__ERR ' + $_.Exception.Message.Replace("`n", ' | ').Replace("`r", ''))
+        }
+        Write-Output '__END__'
+        [Console]::Out.Flush()
     }
     return
 }

@@ -128,6 +128,47 @@ function ps(script, timeoutMs = 30000) {
 const txt = (s) => ({ type: "text", text: s });
 const fail = (s) => ({ content: [txt(String(s))], isError: true });
 
+// The agent runner drives the same toolkit in a schema-locked loop and can work
+// in a hidden background worker, so a model can hand off a whole task and keep
+// talking. Path is resolved next to this file; override with VIDACT_AGENT.
+const AGENTPS1 = process.env.VIDACT_AGENT || path.resolve(__dirname, "..", "win", "agent.ps1");
+
+function agent(args, timeoutMs = 900000) {
+  return new Promise((resolve) => {
+    let out = "", err = "", done = false;
+    let child;
+    try {
+      child = spawn("powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", AGENTPS1, ...args],
+        { windowsHide: true });
+    } catch (e) {
+      return resolve({ ok: false, text: "", err: String(e && e.message || e) });
+    }
+    const timer = setTimeout(() => {
+      if (done) return;
+      try { child.kill(); } catch {}
+      resolve({ ok: false, text: out.trim(), err: "timeout after " + timeoutMs + "ms" });
+    }, timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("error", (e) => {
+      if (done) return; done = true; clearTimeout(timer);
+      resolve({ ok: false, text: out.trim(), err: String(e && e.message || e) });
+    });
+    child.on("close", (code) => {
+      if (done) return; done = true; clearTimeout(timer);
+      resolve({ ok: code === 0, text: out.trim(), err: err.trim() });
+    });
+  });
+}
+
+function agentText(r) {
+  const body = [r.text, r.err].filter(Boolean).join("\n").trim();
+  return r.ok ? { content: [txt(body || "ok")] } : fail(body || "agent failed");
+}
+
 // ---------------------------------------------------------------------- tools
 const tools = {
   screen_size: {
@@ -549,8 +590,7 @@ if (${pid} -gt 0) { Stop-Process -Id ${pid} -Force; Json @{ killed=${pid} } } el
     }
   },
 
-  send_keys_to: {
-    description: "Focus a window by title, then type text into it. Combines focus, wait and typing.",
+  send_keys_to: {    description: "Focus a window by title, then type text into it. Combines focus, wait and typing.",
     inputSchema: {
       type: "object",
       properties: { title: { type: "string" }, text: { type: "string" } },
@@ -577,6 +617,123 @@ if (-not $w) { Json @{ found=$false } } else {
 }`);
       return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
     }
+  },
+
+  // ---------------------------------------------------------------- agent mode
+  // One call, whole task: look -> act -> verify until it is done or it runs out
+  // of steps. background=true detaches into a hidden worker (no focus stealing)
+  // and returns a job id immediately; poll it with agent_status / agent_logs.
+  agent_task: {
+    description:
+      "Give Vidact a whole desktop task to finish on its own (open an app, fill a form, read a window, save a file). " +
+      "Set background=true to run it in a hidden worker that never steals focus and returns a job id right away.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: { type: "string", description: "Plain-language task, e.g. 'open Notepad, type hello, save as hello.txt in Documents'" },
+        background: { type: "boolean", description: "true = detached worker, returns immediately with a job id" },
+        model: { type: "string", description: "Local model name (default: the configured one)" },
+        engine: { type: "string", enum: ["auto", "ollama", "kilo"], description: "Which local engine to drive (default auto)" },
+        max_steps: { type: "number", description: "Decision cap (default 12)" }
+      },
+      required: ["task"]
+    },
+    async run(a) {
+      const args = ["run", String(a.task || "")];
+      if (a.background) args.push("--bg");
+      if (a.model) args.push("--model", String(a.model));
+      if (a.engine) args.push("--engine", String(a.engine));
+      if (a.max_steps) args.push("--max-steps", String(a.max_steps));
+      const r = await agent(args, a.background ? 120000 : 1200000);
+      return agentText(r);
+    }
+  },
+
+  agent_subagents: {
+    description:
+      "Split work across subagents: one independent job per task, so several tasks run at once. " +
+      "parallel=true starts them together; background=true detaches all of them.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tasks: { type: "array", items: { type: "string" }, description: "One task per subagent" },
+        parallel: { type: "boolean" },
+        background: { type: "boolean" },
+        model: { type: "string" },
+        engine: { type: "string", enum: ["auto", "ollama", "kilo"] }
+      },
+      required: ["tasks"]
+    },
+    async run(a) {
+      const list = Array.isArray(a.tasks) ? a.tasks.map(String) : [String(a.tasks || "")];
+      const args = ["sub", ...list];
+      if (a.parallel) args.push("--parallel");
+      if (a.background) args.push("--bg");
+      if (a.model) args.push("--model", String(a.model));
+      if (a.engine) args.push("--engine", String(a.engine));
+      const r = await agent(args, a.background ? 120000 : 1200000);
+      return agentText(r);
+    }
+  },
+
+  agent_jobs: {
+    description: "List agent jobs with status, step count and task, newest first.",
+    inputSchema: { type: "object", properties: {} },
+    async run() {
+      return agentText(await agent(["list"], 60000));
+    }
+  },
+
+  agent_status: {
+    description: "Status and result of one agent job by id.",
+    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+    async run(a) {
+      return agentText(await agent(["status", String(a.id)], 60000));
+    }
+  },
+
+  agent_logs: {
+    description: "Tail an agent job's decision log (each step, its action and what the screen returned).",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" }, tail: { type: "number" } },
+      required: ["id"]
+    },
+    async run(a) {
+      const args = ["logs", String(a.id)];
+      if (a.tail) args.push("--tail", String(a.tail));
+      return agentText(await agent(args, 60000));
+    }
+  },
+
+  agent_wait: {
+    description: "Wait for a background job to finish and return its result.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" }, timeout: { type: "number", description: "seconds, default 300" } },
+      required: ["id"]
+    },
+    async run(a) {
+      const args = ["wait", String(a.id)];
+      if (a.timeout) args.push("--timeout", String(a.timeout));
+      return agentText(await agent(args, ((a.timeout || 300) + 30) * 1000));
+    }
+  },
+
+  agent_stop: {
+    description: "Stop a running agent job by id.",
+    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+    async run(a) {
+      return agentText(await agent(["stop", String(a.id)], 60000));
+    }
+  },
+
+  agent_models: {
+    description: "List the local models Vidact can drive, from Ollama and Kilo's local model server, with loaded state.",
+    inputSchema: { type: "object", properties: {} },
+    async run() {
+      return agentText(await agent(["models"], 120000));
+    }
   }
 };
 
@@ -591,7 +748,7 @@ async function handle(msg) {
     return reply(id, {
       protocolVersion: (params && params.protocolVersion) || "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "hands", version: "1.0.0" }
+      serverInfo: { name: "vidact", version: "1.2.0" }
     });
   }
   if (method === "notifications/initialized" || method === "initialized") return;

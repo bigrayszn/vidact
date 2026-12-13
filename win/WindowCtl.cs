@@ -105,6 +105,8 @@ namespace WindowCtl
         private static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
         [DllImport("user32.dll")]
         private static extern bool SetCursorPos(int x, int y);
+
+        
         [DllImport("user32.dll")]
         private static extern bool GetCursorPos(out POINT p);
         [DllImport("user32.dll")]
@@ -296,6 +298,13 @@ namespace WindowCtl
             return info.hwndFocus.ToInt64();
         }
 
+        /// <summary>Move the mouse without a click, so a control that shows
+        /// itself only on hover can appear.</summary>
+        public static bool Hover(int x, int y)
+        {
+            return SetCursorPos(x, y);
+        }
+
         public static long RootWindow(long hwnd)
         {
             IntPtr root = GetAncestor(new IntPtr(hwnd), GA_ROOT);
@@ -393,7 +402,8 @@ namespace WindowCtl
                 SwitchToThisWindow(h, true);
                 if (GetForegroundWindow() == h) return true;
 
-                // Last resort: minimise and restore, which makes Windows hand over focus.
+                // Last resort: minimise and restore, which makes Windows hand over
+                // the foreground. Without it a click on a covered window fails.
                 if (attempt >= 3 && !IsIconic(h))
                 {
                     ShowWindow(h, SW_MINIMIZE);
@@ -408,21 +418,6 @@ namespace WindowCtl
             return GetForegroundWindow() == h;
         }
 
-        public static bool Minimize(long hwnd)
-        {
-            return ShowWindow(new IntPtr(hwnd), SW_MINIMIZE);
-        }
-
-        public static bool Maximize(long hwnd)
-        {
-            return ShowWindow(new IntPtr(hwnd), SW_MAXIMIZE);
-        }
-
-        public static bool Restore(long hwnd)
-        {
-            return ShowWindow(new IntPtr(hwnd), SW_RESTORE);
-        }
-
         public static bool Close(long hwnd)
         {
             return PostMessage(new IntPtr(hwnd), WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
@@ -433,6 +428,39 @@ namespace WindowCtl
             uint flags = SWP_NOZORDER | SWP_SHOWWINDOW;
             if (width <= 0 || height <= 0) flags |= SWP_NOSIZE;
             return SetWindowPos(new IntPtr(hwnd), IntPtr.Zero, x, y, width, height, flags);
+        }
+
+        /// <summary>Type straight into a window's focused control with WM_CHAR.
+        /// Used when another app holds the foreground, so SendInput would land
+        /// in the wrong place. No foreground change is needed.</summary>
+        public static bool TypeTextDirect(long hwnd, string text)
+        {
+            IntPtr h = new IntPtr(hwnd);
+            if (!IsWindow(h)) return false;
+            long focus = FocusedWindow(hwnd);
+            if (focus == 0 || RootWindow(focus) != hwnd) focus = hwnd;
+            IntPtr target = new IntPtr(focus);
+            const uint WM_CHAR = 0x0102;
+            const uint WM_KEYDOWN = 0x0100;
+            const uint WM_KEYUP = 0x0101;
+            bool any = false;
+            foreach (char c in text)
+            {
+                if (c == '\r') continue;
+                if (c == '\n' || c == '\t')
+                {
+                    int vk = c == '\n' ? 13 : 9;
+                    PostMessage(target, WM_KEYDOWN, new IntPtr(vk), IntPtr.Zero);
+                    PostMessage(target, WM_CHAR, new IntPtr(c), new IntPtr(1));
+                    PostMessage(target, WM_KEYUP, new IntPtr(vk), IntPtr.Zero);
+                }
+                else
+                {
+                    PostMessage(target, WM_CHAR, new IntPtr(c), new IntPtr(1));
+                }
+                any = true;
+            }
+            return any;
         }
 
         public static bool TypeText(long hwnd, string text, int delayMs)
@@ -654,37 +682,11 @@ namespace WindowCtl
             return true;
         }
 
+        /// <summary>Save a window picture at full size: PrintWindow first, so a
+        /// covered window still works, then live pixels if that fails.</summary>
         public static bool SaveShot(long hwnd, string path)
         {
-            IntPtr h = new IntPtr(hwnd);
-            RECT r;
-            if (!IsWindow(h) || !GetWindowRect(h, out r)) return false;
-            int width = r.Right - r.Left;
-            int height = r.Bottom - r.Top;
-            if (width <= 0 || height <= 0) return false;
-
-            using (Bitmap bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
-            {
-                using (Graphics g = Graphics.FromImage(bmp))
-                {
-                    IntPtr hdc = g.GetHdc();
-                    bool ok = PrintWindow(h, hdc, 2);
-                    g.ReleaseHdc(hdc);
-                    if (!ok)
-                    {
-                        try
-                        {
-                            g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(width, height));
-                        }
-                        catch
-                        {
-                            return false;
-                        }
-                    }
-                }
-                bmp.Save(path, ImageFormat.Png);
-            }
-            return true;
+            return CaptureScaled(hwnd, path, 1.0, 2) || CaptureScaled(hwnd, path, 1.0, 1);
         }
 
         // Pixel-accurate capture of the window as it actually looks on screen.
@@ -761,30 +763,5 @@ namespace WindowCtl
             }
         }
 
-        public static bool SaveShotLive(long hwnd, string path)
-        {
-            IntPtr h = new IntPtr(hwnd);
-            RECT r;
-            if (!IsWindow(h) || !GetWindowRect(h, out r)) return false;
-            int width = r.Right - r.Left;
-            int height = r.Bottom - r.Top;
-            if (width <= 0 || height <= 0) return false;
-            try
-            {
-                using (Bitmap bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
-                {
-                    using (Graphics g = Graphics.FromImage(bmp))
-                    {
-                        g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(width, height));
-                    }
-                    bmp.Save(path, ImageFormat.Png);
-                }
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
     }
 }

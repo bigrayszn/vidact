@@ -97,16 +97,6 @@ Check 'type, verify, save and close (own window)' {
     ($typed -match 'type=ok') -and ($saved -match 'keys=ok') -and ($closed -match 'window_closed=yes')
 }
 
-Check 'clipboard set and get' {
-    Add-Type -AssemblyName System.Windows.Forms
-    $old = [System.Windows.Forms.Clipboard]::GetText()
-    W clip-set 'Vidact clipboard test' | Out-Null
-    $got = (W clip-get) -join "`n"
-    if ($old -ne $null) { [System.Windows.Forms.Clipboard]::SetText($old) }
-    Write-Host ("    got: " + $got)
-    $got -match 'Vidact clipboard test'
-}
-
 Check 'window screenshot is written' {
     $png = Join-Path $env:TEMP 'Vidact-selftest\shot.png'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $png) | Out-Null
@@ -128,26 +118,26 @@ Check 'eyes: OCR reads text from a window' {
     $out -match 'PRESS ME'
 }
 
-Check 'eyes: lookwin reads coordinates inside a window' {
+Check 'eyes: see reads coordinates inside a window' {
     $hwnd = Start-TestApp -Name (New-Title 'wh-look')
     if (-not $hwnd) { return $false }
-    $out = (W lookwin "hwnd:$hwnd") -join "`n"
+    $out = (W see "hwnd:$hwnd") -join "`n"
     Write-Host ('    ' + (($out -split "`n")[0]))
-    ($out -match 'look hwnd=0x') -and ($out -match '\[[0-9]+,[0-9]+\]') -and ($out -match 'PRESS ME')
+    ($out -match 'see hwnd=0x') -and ($out -match '\[[0-9]+,[0-9]+\]') -and ($out -match 'PRESS ME')
 }
 
-Check 'eyes: look reads the whole desktop' {
-    $out = (W look) -join "`n"
+Check 'eyes: see --screen reads the whole desktop' {
+    $out = (W see --screen) -join "`n"
     Write-Host ('    ' + (($out -split "`n")[0]))
-    ($out -match 'look screen=[0-9]+x[0-9]+') -and ($out -match 'words=[1-9]')
+    ($out -match 'see screen=[0-9]+x[0-9]+') -and ($out -match 'words=[1-9]')
 }
 
-Check 'eyes+hands: clickwordwin presses a button by its label' {
+Check 'eyes+hands: findtext --click presses a button by its label' {
     $applog = Join-Path $env:TEMP ('winctl-click-' + [guid]::NewGuid().ToString('N') + '.log')
     $hwnd = Start-TestApp -Name (New-Title 'wh-click') -Log $applog
     if (-not $hwnd) { return $false }
     Start-Sleep -Milliseconds 400
-    $out = (W clickwordwin "hwnd:$hwnd" 'PRESS ME') -join "`n"
+    $out = (W findtext "hwnd:$hwnd" 'PRESS ME' --click) -join "`n"
     Start-Sleep -Milliseconds 500
     $logged = if (Test-Path $applog) { (Get-Content -LiteralPath $applog -Raw) } else { '' }
     Write-Host ("    " + $out.Split("`n")[-1])
@@ -155,10 +145,10 @@ Check 'eyes+hands: clickwordwin presses a button by its label' {
     ($out -match 'click=ok') -and ($logged -match 'button')
 }
 
-Check 'eyes: findword locates text' {
+Check 'eyes: findtext locates text' {
     $hwnd = Start-TestApp -Name (New-Title 'wh-find')
     if (-not $hwnd) { return $false }
-    $out = (W findwordwin "hwnd:$hwnd" 'PRESS ME') -join "`n"
+    $out = (W findtext "hwnd:$hwnd" 'PRESS ME') -join "`n"
     Write-Host ('    ' + $out.Split("`n")[-1])
     ($out -match "found='") -and ($out -match 'at=[0-9]+,[0-9]+')
 }
