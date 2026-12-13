@@ -174,7 +174,7 @@ agent.ps1 _worker <id>            (internal)
 
 ## 5. MCP server (`mcp/hands-mcp.js`)
 
-Dependency-free stdio JSON-RPC 2.0 server. 31 tools in three groups.
+Dependency-free stdio JSON-RPC 2.0 server. 37 tools in four groups (seeing, acting, agents, jobs).
 
 ### 5.1 Seeing
 
@@ -244,7 +244,7 @@ when the user is busy, and never claim an action that did not happen.
 
 **The live-install trap:** `%LOCALAPPDATA%\Programs\AgentHands\hands-mcp.js`
 was a stale 27 KB copy with none of the agent tools, and OpenCode/Kilo were
-pointed at it. The repo copy is 42 KB and has all 31 tools. The fix is to point
+pointed at it. The repo copy is 42 KB and has all 37 tools. The fix is to point
 the clients at the repo file (single source of truth) and to refresh the
 AgentHands copy so older references also work.
 
@@ -388,7 +388,7 @@ about 2.3 GB free because Ollama had reloaded `qwen3:8b` at 40 960 context
 # Is the MCP server the current one, with agent tools?
 '{...initialize...}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}' | node C:\Users\offic\vidact\mcp\hands-mcp.js
-# expect 31 tools including agent_task, agent_subagents, agent_models
+# expect 37 tools including agent_task, agent_subagents, agent_models
 
 # Can a model actually finish a verifiable task?
 powershell -File C:\Users\offic\vidact\win\agent.ps1 run `

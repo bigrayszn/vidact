@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.4 — 2026-12-13
+
+**Docs match the shipped server.**
+
+### Fixed
+- `docs/PROMPT.md` still said the MCP server had 31 tools. It has 37, in four
+  groups (seeing, acting, agents, jobs) — verified with a `tools/list`
+  handshake, not by counting lines.
+- The MCP server's `serverInfo.version` now tracks the release.
+
+---
+
 ## 1.4.3 — 2026-12-13
 
 **Fastest model by default, and the 8B measured through Kilo.**
