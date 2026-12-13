@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.4.1 — 2026-12-13
+
+**Stable model IDs and a clean restart.**
+
+### Fixed
+- The Kilo tuner's `-RestartKilo` now stops every Kilo `llama-server` before
+  relaunching. Routers outlive the app window; a surviving router kept serving
+  from the old preset and an old API key (401s) and held VRAM.
+- Restored the model IDs Kilo already knew (`qwen3-abliterated-8b-1bf41ba3`,
+  `qwen3-abliterated-4b-318285`) instead of renaming them during the store
+  rebuild. The provider list, the store and `models.ini` now agree, so the model
+  picker keeps working.
+
+### Verified
+- In the running app: three models listed, 4B loaded in 8 s, **59.8 tok/s**
+  (62 tok/s predicted), 6.2 GB VRAM used.
+
+---
+
 ## 1.4.0 — 2026-12-13
 
 **Fast native local models, wired into every client by default.**

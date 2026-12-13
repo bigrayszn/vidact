@@ -129,6 +129,11 @@ if ($CleanStale) {
 
 if ($RestartKilo) {
     Write-Host "Restarting Kilo Desktop..."
+    # Routers outlive the app window, so kill them by name or the restarted app
+    # keeps talking to a router that read the old preset (and the old API key).
+    Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'kilo-desktop' } |
+        ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force } catch { } }
     Get-Process kilo-desktop -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Seconds 3
     $exe = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'KiloDesktop') -Directory -Filter 'app-*' |

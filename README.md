@@ -1,6 +1,6 @@
-# Vidact
+﻿# Vidact
 
-**Version 1.4.0** · [CHANGELOG.md](CHANGELOG.md)
+**Version 1.4.1** Â· [CHANGELOG.md](CHANGELOG.md)
 
 **Eyes and hands for any Windows app.** See what a window shows, read it, click
 it, type into it, and let background agents do long jobs without taking over
@@ -54,16 +54,16 @@ desktop: it must see the screen, and it must act on it.
 | `uia-click <target> <name> [--inside <parent>]` | press a control by name | `win.ps1 uia-click 0x1A2B "Close Tab" --inside notes.txt` |
 | `uia-set <target> <name> <value>` | put text in a field by name | `win.ps1 uia-set explorer "Address" "C:\Temp"` |
 | `run <program\|path\|url>` | start a program, file or page | `win.ps1 run notepad` |
-| `elevate …` | optional admin helper for elevated windows | `win.ps1 elevate status` |
+| `elevate â€¦` | optional admin helper for elevated windows | `win.ps1 elevate status` |
 
 ### Status words, not booleans
 
 Every verb answers with a status you can trust:
 
-* `ok` — proof that it worked (text read back, title changed, window gone).
-* `sent`, `posted`, `delivered` — the action was delivered, but nothing visible
+* `ok` â€” proof that it worked (text read back, title changed, window gone).
+* `sent`, `posted`, `delivered` â€” the action was delivered, but nothing visible
   changed yet.
-* `failed`, `differs`, `blocked` — with a reason.
+* `failed`, `differs`, `blocked` â€” with a reason.
 
 Example: `type=ok 0x462057C chars=16 verified=yes how=input`.
 
@@ -89,8 +89,8 @@ win.ps1 ocr 0x5170C --scale 2 -> "This domain is for use in documentation
 
 Typing, key presses, clicking, closing, `uia-click` and `uia-set` accept only:
 
-* `0x1A2B` or `hwnd:0x1A2B` — one handle,
-* `pid:1234` — one process,
+* `0x1A2B` or `hwnd:0x1A2B` â€” one handle,
+* `pid:1234` â€” one process,
 
 and they refuse a title part, or any selector that fits more than one window:
 
@@ -160,7 +160,7 @@ or moving the real cursor (`focus --bg` refuses outright).
 
 ### Deterministic verb-step jobs (`jobs.ps1`)
 
-`jobs.ps1` runs an exact JSON program of `win.ps1` verbs — no model, every step
+`jobs.ps1` runs an exact JSON program of `win.ps1` verbs â€” no model, every step
 verified against its evidence line. Foreground blocks; background returns a job
 id immediately and its steps post input with `--bg`, so several jobs and
 subagents can run in parallel without touching your screen:
@@ -180,7 +180,7 @@ same runner.
 ## Local models in Kilo: native and fast
 
 Kilo Desktop has its own local model server (a bundled llama.cpp router). Vidact
-registers your GGUFs there directly — no Ollama in the path — and gives the
+registers your GGUFs there directly â€” no Ollama in the path â€” and gives the
 router a preset that fits the card.
 
 The default Kilo launch has no context size, so llama.cpp uses the model's
@@ -206,7 +206,7 @@ Measured on an RTX 4070 Laptop (8 GB), same model, same prompt:
 | Model | Context | Before | After |
 |---|---|---|---|
 | Qwen3 4B | 16 384 | 12 tok/s | **61 tok/s** |
-| Qwen3 8B | 8 192 | — | **27 tok/s** (37/37 layers on GPU) |
+| Qwen3 8B | 8 192 | â€” | **27 tok/s** (37/37 layers on GPU) |
 
 Apply it, and verify, with one command:
 
@@ -291,7 +291,7 @@ parallel run gives false failures.
 
 ## Limits
 
-* A command is one line. Use `keys … "{ENTER}"` for Enter, not a newline.
+* A command is one line. Use `keys â€¦ "{ENTER}"` for Enter, not a newline.
 * Small text needs `--scale 2` or more; the window may show a picture smaller
   than its real size.
 * A window that is minimized has no picture and no controls to read. Restore it
