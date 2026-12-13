@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.4.2 — 2026-12-13
+
+**One agent loop, two local engines — Kilo or Ollama, your choice per task.**
+
+### Added
+- `--engine auto|ollama|kilo` on `run`, `sub` and `check`. `auto` picks Kilo
+  when its router is running and treats a name with `:` or `/` as an Ollama
+  tag. Kilo's random port and API key are discovered at run time; the model is
+  loaded through `POST /models/load` and waited for, because the router starts
+  with `--no-models-autoload`.
+- `agent.ps1 models` now lists both servers: every Ollama tag plus every Kilo
+  model with its `loaded`/`unloaded` state.
+- `check --engine kilo` drives every model on Kilo's router, not just Ollama tags.
+- `VIDACT_ENGINE` sets the default engine.
+
+### Fixed
+- Kilo's MCP advertised `--engine kilo` while the runner ignored it. The flag
+  is now implemented end to end.
+- Requests failed with *ill-formed UTF-8 byte* when OCR produced an unpaired
+  surrogate or control byte. Screen text is repaired and bodies are sent as
+  UTF-8 bytes.
+- The per-job log line printed `engine=` and `max-steps=` before those values
+  were read.
+- A correct read-only answer placed in `thought` (with `answer` empty) looped
+  until the step cap. After a successful read, that thought is accepted as the
+  result.
+
+### Verified
+- Kilo 4B: foreground task finished in 2 steps / 24.9 s; background job finished
+  in 2 steps and reported `done` with its answer.
+- Ollama 4B: same task finished in 1 step / 18.5 s.
+- README had mojibake (`â€”`, `Â·`) in every dash and bullet; repaired.
+
+---
+
 ## 1.4.1 — 2026-12-13
 
 **Stable model IDs and a clean restart.**

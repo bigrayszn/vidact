@@ -83,10 +83,45 @@ Options for `run` / `sub`:
 
 - `--bg` / `--fg` — background or foreground (default foreground).
 - `--model M` — any model from `agent.ps1 models`, e.g.
-  `huihui_ai/qwen3-abliterated:8b`.
+  `huihui_ai/qwen3-abliterated:8b` (Ollama) or
+  `qwen3-abliterated-4b-318285` (Kilo).
+- `--engine auto|ollama|kilo` — which local server to drive. `auto` (the
+  default) picks Kilo when its router is running, and treats any name with
+  `:` or `/` as an Ollama tag.
 - `--max-steps N` — hard cap on look→act turns (default 12). No answer in
   that many turns is a failure.
 - `--name X` — a label for the job.
+
+## Two engines, one loop
+
+The same loop drives either local server. Nothing else changes.
+
+| Engine | Server | Model names |
+|---|---|---|
+| `kilo` | Kilo Desktop's bundled llama.cpp router (`/v1/chat/completions`) | `qwen3-abliterated-4b-318285`, `qwen3-abliterated-8b-1bf41ba3`, `qwen3-8b-a3de86` |
+| `ollama` | Ollama (`/api/chat`) | `huihui_ai/qwen3-abliterated:4b`, `abliterated-fast:latest` |
+
+Kilo's router uses a random port and a per-install API key, so both are
+discovered at run time from the running `llama-server` command line and
+`runtime\api-key`; nothing is hard-coded. Because Kilo starts with
+`--no-models-autoload`, the agent loads the chosen model through
+`POST /models/load` and waits until the router reports it `loaded`.
+
+```powershell
+# fastest local option in Kilo (4B at 16k, ~60 tok/s on an RTX 4070 Laptop)
+.\win\agent.ps1 run "open Notepad and type hello" --engine kilo `
+  --model qwen3-abliterated-4b-318285
+
+# big model, still on the GPU
+.\win\agent.ps1 run "open Notepad and type hello" --engine kilo `
+  --model qwen3-abliterated-8b-1bf41ba3
+
+# check every Kilo model in turn
+.\win\agent.ps1 check --engine kilo --max-steps 4
+```
+
+`agent.ps1 models` lists both servers side by side and shows whether each
+Kilo model is `loaded` or `unloaded`.
 
 ## Subagents and parallel work
 
@@ -122,12 +157,21 @@ and marks the job stopped.
 ## Model and toolkit
 
 - Model defaults to `huihui_ai/qwen3-abliterated:8b`. Override with
-  `--model` or the `VIDACT_MODEL` environment variable. The model is kept
-  resident (`keep_alive = -1`) so turns stay fast.
+  `--model`, `VIDACT_MODEL`, or `VIDACT_ENGINE` for the engine. With the
+  Ollama engine the model is kept resident (`keep_alive = -1`) so turns stay
+  fast; with Kilo it is loaded once through the router and stays resident
+  until Kilo or the tuner unloads it.
 - The toolkit defaults to `win.ps1` next to `agent.ps1`. Override with
   `VIDACT_PS1`.
 - Ollama endpoint defaults to `http://127.0.0.1:11434`; override with
   `OLLAMA_HOST`.
+- Screen text is repaired before it is sent (unpaired surrogates and control
+  bytes removed) and bodies are sent as UTF-8 bytes. Without that, one OCR
+  glyph can make llama.cpp reject the whole request with
+  *ill-formed UTF-8 byte*.
+- A read-only task finishes as soon as it has a read. If the model puts the
+  sentence in `thought` and leaves `answer` empty, the loop accepts it after a
+  successful read instead of asking again for four turns.
 
 ## Why it behaves
 

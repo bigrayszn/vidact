@@ -28,6 +28,8 @@ $script:WinPs1 = if ($env:VIDACT_PS1) { $env:VIDACT_PS1 } else { Join-Path $PSSc
 $script:JobsRoot = Join-Path $env:LOCALAPPDATA 'Vidact\jobs'
 $script:DefaultModel = if ($env:VIDACT_MODEL) { $env:VIDACT_MODEL } else { 'huihui_ai/qwen3-abliterated:8b' }
 $script:Ollama = if ($env:OLLAMA_HOST) { $env:OLLAMA_HOST.TrimEnd('/') } else { 'http://127.0.0.1:11434' }
+$script:DefaultEngine = if ($env:VIDACT_ENGINE) { $env:VIDACT_ENGINE } else { 'auto' }
+$script:KiloRuntime = Join-Path $env:APPDATA 'Kilo Desktop\plugins\kilo.local-inference\runtime'
 
 function Say([string]$m) { Write-Host $m }
 function Fail([string]$m) { throw $m }
@@ -141,7 +143,77 @@ function Get-ScreenContext([string]$title, [int]$MaxLines = 45) {
   return ($lines -join "`n")
 }
 
-function Invoke-Chat([string]$model, [string]$system, [string]$user) {
+function Get-KiloEndpoint {
+  # Kilo's local model server is an OpenAI-compatible llama.cpp router. Its port
+  # changes on every launch and its key lives beside models.ini, so both are
+  # discovered, never hard-coded.
+  $keyFile = Join-Path $script:KiloRuntime 'api-key'
+  if (-not (Test-Path $keyFile)) { return $null }
+  $proc = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match 'kilo-desktop' -and $_.CommandLine -match '--models-preset' } |
+    Sort-Object CreationDate -Descending | Select-Object -First 1
+  if (-not $proc) { return $null }
+  $m = [regex]::Match($proc.CommandLine, '--port (\d+)')
+  if (-not $m.Success) { return $null }
+  return @{
+    base = "http://127.0.0.1:$($m.Groups[1].Value)"
+    key  = (Get-Content $keyFile -Raw).Trim()
+    hdr  = @{ Authorization = 'Bearer ' + (Get-Content $keyFile -Raw).Trim() }
+  }
+}
+
+function Connect-KiloModel($ep, [string]$model) {
+  # --no-models-autoload means an unloaded model answers 400, so load it first
+  # and wait for the router to report it resident.
+  $list = Invoke-RestMethod "$($ep.base)/v1/models" -Headers $ep.hdr -TimeoutSec 15
+  $m = @($list.data | Where-Object { $_.id -eq $model })[0]
+  if (-not $m) {
+    throw ("Kilo has no model '{0}'. Known: {1}" -f $model, (($list.data | ForEach-Object { $_.id }) -join ', '))
+  }
+  if ($m.status.value -eq 'loaded') { return }
+  $body = @{ model = $model } | ConvertTo-Json
+  Invoke-RestMethod -Method Post "$($ep.base)/models/load" -Headers $ep.hdr -ContentType 'application/json' -Body $body -TimeoutSec 300 | Out-Null
+  for ($i = 0; $i -lt 90; $i++) {
+    Start-Sleep -Seconds 2
+    $s = @((Invoke-RestMethod "$($ep.base)/v1/models" -Headers $ep.hdr -TimeoutSec 10).data |
+      Where-Object { $_.id -eq $model })[0]
+    if ($s -and $s.status.value -eq 'loaded') { return }
+  }
+  throw "Kilo model '$model' did not finish loading"
+}
+
+function Resolve-Engine([string]$engine, [string]$model) {
+  if ($engine -and $engine -ne 'auto') { return $engine }
+  # Ollama tags carry a tag or a namespace (name:tag, ns/name); Kilo ids do not.
+  if ($model -match ':' -or $model -match '/') { return 'ollama' }
+  if (Get-KiloEndpoint) { return 'kilo' }
+  return 'ollama'
+}
+
+function Repair-Text([string]$s) {
+  # OCR occasionally yields an unpaired surrogate or a control byte. A lone
+  # surrogate cannot be encoded as UTF-8, and llama.cpp rejects the whole request
+  # ("ill-formed UTF-8 byte"), so strip them before the JSON is built.
+  if (-not $s) { return '' }
+  $sb = New-Object System.Text.StringBuilder
+  for ($i = 0; $i -lt $s.Length; $i++) {
+    $c = $s[$i]
+    if ([char]::IsHighSurrogate($c)) {
+      if ($i + 1 -lt $s.Length -and [char]::IsLowSurrogate($s[$i + 1])) {
+        [void]$sb.Append($c).Append($s[$i + 1]); $i++
+      }
+      continue
+    }
+    if ([char]::IsLowSurrogate($c)) { continue }
+    if ([char]::IsControl($c) -and $c -ne "`n" -and $c -ne "`r" -and $c -ne "`t") { continue }
+    [void]$sb.Append($c)
+  }
+  return $sb.ToString()
+}
+
+function Invoke-Chat([string]$engine, [string]$model, [string]$system, [string]$user) {
+  $system = Repair-Text $system
+  $user = Repair-Text $user
   $schema = @{
     type = 'object'
     properties = @{
@@ -157,6 +229,30 @@ function Invoke-Chat([string]$model, [string]$system, [string]$user) {
     }
     required = @('thought','done','action')
   }
+  if ($engine -eq 'kilo') {
+    $ep = Get-KiloEndpoint
+    if (-not $ep) { throw 'Kilo is not running a local model server (no llama-server with --models-preset).' }
+    Connect-KiloModel $ep $model
+    $body = @{
+      model = $model
+      messages = @(
+        @{ role = 'system'; content = $system },
+        @{ role = 'user'; content = $user }
+      )
+      stream = $false
+      temperature = 0
+      max_tokens = 512
+      response_format = @{
+        type = 'json_schema'
+        json_schema = @{ name = 'vidact_action'; strict = $true; schema = $schema }
+      }
+    } | ConvertTo-Json -Depth 20
+    # Send bytes: PowerShell 5.1 otherwise encodes a JSON string body as ASCII
+    # and mangles every non-ASCII glyph the OCR saw.
+    $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+    $resp = Invoke-RestMethod -Method Post -Uri "$($ep.base)/v1/chat/completions" -Headers $ep.hdr -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 300
+    return [string]$resp.choices[0].message.content
+  }
   $body = @{
     model = $model
     messages = @(
@@ -169,7 +265,8 @@ function Invoke-Chat([string]$model, [string]$system, [string]$user) {
     options = @{ temperature = 0; num_ctx = 8192; num_predict = 512 }
     keep_alive = -1
   } | ConvertTo-Json -Depth 12
-  $resp = Invoke-RestMethod -Method Post -Uri "$script:Ollama/api/chat" -ContentType 'application/json' -Body $body -TimeoutSec 180
+  $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+  $resp = Invoke-RestMethod -Method Post -Uri "$script:Ollama/api/chat" -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 180
   return [string]$resp.message.content
 }
 
@@ -196,12 +293,12 @@ function Set-ModelField($obj, [string]$name, $value) {
 
 # One model turn. A reply that does not parse gets one short retry, then a hard
 # failure. It never becomes a result: broken JSON must not look like success.
-function Invoke-Model([string]$model, [string]$system, [string]$user) {
-  $txt = Invoke-Chat $model $system $user
+function Invoke-Model([string]$engine, [string]$model, [string]$system, [string]$user) {
+  $txt = Invoke-Chat $engine $model $system $user
   $d = ConvertFrom-ModelText $txt
   if ($d -and $d.PSObject.Properties['action']) { return $d }
   $nudge = $user + "`n`nAnswer at once. Compact JSON only. thought: at most 15 words. Populate the field your action needs (title/word/text/key); never leave it empty."
-  $txt2 = Invoke-Chat $model $system $nudge
+  $txt2 = Invoke-Chat $engine $model $system $nudge
   $d = ConvertFrom-ModelText $txt2
   if ($d -and $d.PSObject.Properties['action']) { return $d }
   $shown = if ($txt2) { $txt2 } else { $txt }
@@ -241,6 +338,9 @@ Finish: set done=true and put ONE short verified result sentence in answer.
 Keep thought short (at most 15 words). Never copy the screen into thought or answer.
 Set done=true only when the task is verified complete (you saw the result on screen).
 On the final turn use action=none, done=true, and answer=<what was verified>.
+If the task only asks you to read or report something, finish on the very next
+turn after reading: action=none, done=true, answer=<the sentence>. Put the result
+in answer, never only in thought.
 If you are still working, set done=false and give one action.
 Be literal: open the thing, click the thing, type the thing, then read the same
 window back with see/window/uia-text and finish only if the result is visible.
@@ -266,7 +366,9 @@ function Invoke-AgentWorker([string]$id) {
   try {
     & $log "[$id] task: $($meta.task)"
     $model = if ($meta.model) { $meta.model } else { $script:DefaultModel }
+    $engine = Resolve-Engine $(if ($meta.engine) { [string]$meta.engine } else { $script:DefaultEngine }) $model
     $maxSteps = if ($meta.maxSteps) { [int]$meta.maxSteps } else { 12 }
+    & $log "[$id] engine=$engine model=$model max-steps=$maxSteps"
     # Background jobs deliver type/keys/click through win.ps1 --bg (posted
     # messages): the worker is hidden AND the target windows are never focused.
     $bgMode = ($meta.mode -eq 'background') -or ($meta.bg -eq $true)
@@ -291,7 +393,7 @@ function Invoke-AgentWorker([string]$id) {
       # Near the end, a small model keeps working and never answers. Say it plainly.
       $left = $maxSteps - $step + 1
       if ($left -le 3 -and -not $verifiedText) { $ctx += "`n`nNOTE: $left turn(s) left. If the task is done and verified, answer now: done=true, answer=<result>." }
-      $d = Invoke-Model $model $system $ctx
+      $d = Invoke-Model $engine $model $system $ctx
       $meta.steps = $step; Write-Meta $meta
       & $log ("[{0}] step {1}: {2} {3}" -f $id, $step, $d.action, $(if ($d.done) { '(done)' } else { '' }))
       & $log ("    thought: {0}" -f $d.thought)
@@ -307,6 +409,16 @@ function Invoke-AgentWorker([string]$id) {
       }
       if ($d.action -eq 'none') {
         if ($ans) { $finish = $ans; break }
+        # A small model often answers a read-only task in `thought` and forgets
+        # `answer`. If the last successful action was a read, its sentence IS the
+        # verified result; accepting it stops four pointless none-turns.
+        $lastRead = @($history | Where-Object { $_ -match '^- (see|window|uia-text) ' })[-1]
+        $lastAction = @($history | Select-Object -Last 1)[0]
+        if ($lastRead -and $lastAction -eq $lastRead -and $d.thought -and ([string]$d.thought).Trim()) {
+          $finish = ([string]$d.thought).Trim()
+          & $log '    (none with no answer; accepted the thought after a successful read)'
+          break
+        }
         & $log '    (none with no answer; asking again)'
         [void]$history.Add('- invalid: action=none, done=false, and answer was empty')
         continue
@@ -472,7 +584,7 @@ if ($argv.Count -ge 2) { $rest = @($argv[1..($argv.Count - 1)]) }
 
 switch ($cmd) {
   'run' {
-    $parsed = Get-Flags $rest @('model', 'max-steps', 'name')
+    $parsed = Get-Flags $rest @('model', 'max-steps', 'name', 'engine')
     $task = ($parsed.pos -join ' ').Trim()
     if (-not $task) { Fail 'Give a task: agent.ps1 run "open notepad and type hello"' }
     $bg = $parsed.flags.ContainsKey('bg') -or ($parsed.flags.ContainsKey('background'))
@@ -480,6 +592,7 @@ switch ($cmd) {
     $meta = New-Job $task $(if ($bg) { 'background' } else { 'foreground' }) '' $name
     if ($bg) { $meta | Add-Member -NotePropertyName bg -NotePropertyValue $true -Force }
     if ($model) { $meta | Add-Member -NotePropertyName model -NotePropertyValue $model -Force }
+    if ($parsed.flags['engine']) { $meta | Add-Member -NotePropertyName engine -NotePropertyValue $parsed.flags['engine'] -Force }
     if ($ms) { $meta | Add-Member -NotePropertyName maxSteps -NotePropertyValue ([int]$ms) -Force }
     Write-Meta $meta
     if ($bg) {
@@ -493,7 +606,7 @@ switch ($cmd) {
     if ($code) { exit $code }
   }
   'sub' {
-    $parsed = Get-Flags $rest @('model', 'max-steps')
+    $parsed = Get-Flags $rest @('model', 'max-steps', 'engine')
     $tasks = @($parsed.pos)
     if ($tasks.Count -eq 0) { Fail 'Give one or more tasks: agent.ps1 sub "task a" "task b" --parallel' }
     $bg = $parsed.flags.ContainsKey('bg')
@@ -502,6 +615,7 @@ switch ($cmd) {
     foreach ($t in $tasks) {
       $meta = New-Job $t 'subagent' '' $null
       if ($parsed.flags['model']) { $meta | Add-Member -NotePropertyName model -NotePropertyValue $parsed.flags['model'] -Force }
+      if ($parsed.flags['engine']) { $meta | Add-Member -NotePropertyName engine -NotePropertyValue $parsed.flags['engine'] -Force }
       if ($parsed.flags['max-steps']) { $meta | Add-Member -NotePropertyName maxSteps -NotePropertyValue ([int]$parsed.flags['max-steps']) -Force }
       if ($bg) { $meta | Add-Member -NotePropertyName bg -NotePropertyValue $true -Force }
       Write-Meta $meta
@@ -548,19 +662,37 @@ switch ($cmd) {
     Wait-JobDone $id $sec
   }
   'models' {
-    # Every local model this PC can drive: the Ollama tags.
-    $list = Invoke-RestMethod -Method Get -Uri "$script:Ollama/api/tags" -TimeoutSec 10
-    foreach ($m in $list.models) { Say ("{0,-38} {1,6:N1} GB" -f $m.name, ($m.size / 1GB)) }
-    Say ("total: " + @($list.models).Count)
+    # Every local model this PC can drive: Ollama tags and Kilo's own server.
+    $n = 0
+    try {
+      $list = Invoke-RestMethod -Method Get -Uri "$script:Ollama/api/tags" -TimeoutSec 10
+      Say 'Ollama:'
+      foreach ($m in $list.models) { Say ("  {0,-38} {1,6:N1} GB" -f $m.name, ($m.size / 1GB)); $n++ }
+    } catch { Say 'Ollama: not reachable' }
+    $ep = Get-KiloEndpoint
+    if ($ep) {
+      try {
+        $km = Invoke-RestMethod "$($ep.base)/v1/models" -Headers $ep.hdr -TimeoutSec 10
+        Say 'Kilo local model server:'
+        foreach ($m in $km.data) { Say ("  {0,-38} {1}" -f $m.id, $m.status.value); $n++ }
+      } catch { Say "Kilo: $($_.Exception.Message)" }
+    } else {
+      Say 'Kilo local model server: not running'
+    }
+    Say "total: $n"
   }
   'check' {
     # Drive Vidact with one model, or with every local model, and say pass or fail.
-    $parsed = Get-Flags $rest @('model', 'task', 'max-steps')
+    $parsed = Get-Flags $rest @('model', 'task', 'max-steps', 'engine')
     $task = $parsed.flags['task']
     if (-not $task) { $task = 'Read the active window and say its title in one sentence.' }
     $ms = if ($parsed.flags['max-steps']) { [int]$parsed.flags['max-steps'] } else { 5 }
     if ($parsed.flags['model']) {
       $models = @($parsed.flags['model'])
+    } elseif ($parsed.flags['engine'] -eq 'kilo') {
+      $ep = Get-KiloEndpoint
+      if (-not $ep) { Fail 'Kilo is not running a local model server.' }
+      $models = @((Invoke-RestMethod "$($ep.base)/v1/models" -Headers $ep.hdr -TimeoutSec 10).data | ForEach-Object { $_.id })
     } else {
       $list = Invoke-RestMethod -Method Get -Uri "$script:Ollama/api/tags" -TimeoutSec 10
       $models = @($list.models | ForEach-Object { $_.name })
@@ -569,6 +701,7 @@ switch ($cmd) {
     foreach ($m in $models) {
       $meta = New-Job $task 'check' '' $null
       $meta | Add-Member -NotePropertyName model -NotePropertyValue $m -Force
+      if ($parsed.flags['engine']) { $meta | Add-Member -NotePropertyName engine -NotePropertyValue $parsed.flags['engine'] -Force }
       $meta | Add-Member -NotePropertyName maxSteps -NotePropertyValue $ms -Force
       Write-Meta $meta
       [void](Invoke-AgentWorker $meta.id)

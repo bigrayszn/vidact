@@ -106,13 +106,29 @@ Safety guards that exist because small models repeat mistakes:
 
 ### 4.2 Model request
 
-Ollama-compatible `/api/chat`:
+Two engines, one loop. `--engine auto` (default) uses Kilo when its router is
+running, and treats a model name containing `:` or `/` as an Ollama tag.
+
+Ollama — `/api/chat`:
 
 ```
 stream=false, think=false, keep_alive=-1
 format = <JSON schema for the action object>
 options = { temperature: 0, num_ctx: 8192, num_predict: 512 }
 ```
+
+Kilo — `/v1/chat/completions` on the bundled llama.cpp router:
+
+```
+stream=false, temperature=0, max_tokens=512
+response_format = { type: json_schema, json_schema: { name, strict:true, schema } }
+Authorization: Bearer <runtime\api-key>
+```
+
+The router port and key are discovered every run: the port from the newest
+`llama-server` process whose command line contains `--models-preset`, the key
+from `runtime\api-key`. With `--no-models-autoload`, the agent calls
+`POST /models/load` and polls `/v1/models` until `status.value == loaded`.
 
 Schema (shared by all actions):
 
@@ -123,20 +139,28 @@ text string · word string · key string · title string · ms integer
 required: thought, done, action
 ```
 
+Before any request the screen text is repaired: unpaired surrogates and control
+bytes are dropped, and the body is sent as UTF-8 bytes (PowerShell 5.1 would
+otherwise ASCII-encode it), so llama.cpp cannot reject a request with
+*ill-formed UTF-8 byte*.
+
 ### 4.3 Commands
 
 ```
-agent.ps1 run  "<task>" [--bg|--fg] [--model M] [--max-steps N] [--name X]
-agent.ps1 sub  "<t1>" "<t2>" ... [--parallel] [--bg|--fg] [--model M]
+agent.ps1 run  "<task>" [--bg|--fg] [--model M] [--engine auto|ollama|kilo] [--max-steps N] [--name X]
+agent.ps1 sub  "<t1>" "<t2>" ... [--parallel] [--bg|--fg] [--model M] [--engine E]
 agent.ps1 list | status <id> | logs <id> [--tail N] | wait <id> [--timeout S] | stop <id>
 agent.ps1 models
-agent.ps1 check [--model M] [--task T] [--max-steps N]
+agent.ps1 check [--model M] [--engine E] [--task T] [--max-steps N]
 agent.ps1 _worker <id>            (internal)
 ```
 
 - `--fg` (default) — visible, real input, the user can watch.
 - `--bg` — hidden worker; input via `--bg`, windows never focus.
 - `--parallel` with `sub` — start every subagent at once, each its own job.
+- `models` lists both servers and each Kilo model's `loaded`/`unloaded` state.
+- `check --engine kilo` drives every Kilo model in turn; without `--model` it
+  enumerates the router's model list instead of Ollama's tags.
 
 ### 4.4 Job files
 
