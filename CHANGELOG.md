@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.4.7 — 2026-12-13
+
+**Input lands in the window you read — proven with Notepad.**
+
+### Fixed
+- Actions were bound to a title, not a window. Every Notepad is called
+  "Untitled - Notepad", so after reading window A and typing into it, the next
+  read could land on window B and show an empty document. `type`, `keys`,
+  `uia`, `uia-text`, `close` and `see` now target the exact handle once it is
+  known, and the per-turn screen read uses that handle too.
+- `launch` now binds the new window: it diffs the visible-window list before and
+  after (and falls back to the launcher pid), because `Start-Process` can return
+  an app-alias process that owns no window. The first `type` therefore lands in
+  the app that was just opened.
+- The "stuck: model repeated action …" error printed a hashtable and the literal
+  text `.action` instead of the verb, because `"$d.action"` does not interpolate
+  a property. It reports the verb now.
+
+### Verified
+- `run "Open Notepad and type exactly: Vidact works. Then verify…" --bg`:
+  done in 3 steps, bound `0xF41A34`, and the window itself reads
+  `*Vidact works. - Notepad` with the line `Vidact works.` on screen.
+- Read-only subagents still finish in 1 step; parallel pair still passes.
+
+---
+
 ## 1.4.6 — 2026-12-13
 
 **Capability fixes found by running subagents in parallel.**

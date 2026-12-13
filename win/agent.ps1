@@ -113,28 +113,31 @@ function Invoke-Win([string[]]$VerbArgs, [int]$TimeoutMs = 60000) {
 }
 
 # ------------------------------------------------------------------ model
-function Invoke-SeeWindow([string]$title) {
+function Invoke-SeeWindow([string]$title, [string]$hwnd = '') {
   # A named window must stay named. Never let a missing/blank title degrade
   # into a whole-screen read: that fills the context with the covering app and
   # makes a small model repeat the same "window" action forever.
-  if ([string]::IsNullOrWhiteSpace($title)) {
+  # Once a handle is known, use it: several windows can share a title (every
+  # Notepad is "Untitled - Notepad"), and a title lookup can land on another one.
+  $sel = if ($hwnd) { "hwnd:$hwnd" } else { $title }
+  if ([string]::IsNullOrWhiteSpace($sel)) {
     return @{ ok = $false; out = ''; err = 'window action requires a non-empty title' }
   }
-  $r = Invoke-Win @('see', $title, '--behind') 30000
+  $r = Invoke-Win @('see', $sel, '--behind') 30000
   # A process can expose many windows with the same title (Windows Terminal
   # does: one per tab). The guard refuses to guess, so take the first match and
   # let the readback prove which one it is.
-  if (-not $r.ok -and $r.err -match 'matched \d+ windows') {
-    $r = Invoke-Win @('see', $title, '--behind', '--first') 30000
+  if (-not $hwnd -and -not $r.ok -and $r.err -match 'matched \d+ windows') {
+    $r = Invoke-Win @('see', $sel, '--behind', '--first') 30000
   }
   $words = 0
   if ($r.ok -and $r.out -match 'words=(\d+)') { $words = [int]$Matches[1] }
   if ($r.ok -and $words -gt 0) { return $r }
   # PrintWindow can be stale/blank for some WinUI/Electron windows. Auto uses
   # live pixels for a foreground window and PrintWindow for a covered one.
-  $auto = Invoke-Win @('see', $title) 30000
-  if (-not $auto.ok -and $auto.err -match 'matched \d+ windows') {
-    $auto = Invoke-Win @('see', $title, '--first') 30000
+  $auto = Invoke-Win @('see', $sel) 30000
+  if (-not $hwnd -and -not $auto.ok -and $auto.err -match 'matched \d+ windows') {
+    $auto = Invoke-Win @('see', $sel, '--first') 30000
   }
   $autoWords = 0
   if ($auto.ok -and $auto.out -match 'words=(\d+)') { $autoWords = [int]$Matches[1] }
@@ -153,8 +156,62 @@ function Get-ActiveTitle {
   return $line
 }
 
-function Get-ScreenContext([string]$title, [int]$MaxLines = 45) {
-  $r = if ($title) { Invoke-SeeWindow $title } else { Invoke-Win @('see', '--screen') 30000 }
+function Get-WindowSnapshot {
+  # hwnd -> title for everything visible right now, so a launch can name the
+  # window that did not exist a moment ago.
+  $map = @{}
+  $r = Invoke-Win @('list') 20000
+  if (-not $r.ok) { return $map }
+  foreach ($line in ($r.out -split "`r?`n")) {
+    if ($line -match '^(0x[0-9A-Fa-f]+) \|.*\| ([^|]+)$') { $map[$Matches[1]] = $Matches[2].Trim() }
+  }
+  return $map
+}
+
+function Get-NewWindow($before, [int]$TimeoutMs = 10000) {
+  # Start-Process can return a launcher that is not the process owning the
+  # window (Notepad's app alias does this), so diff the window list instead of
+  # trusting the pid.
+  $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+  while ((Get-Date) -lt $deadline) {
+    $now = Get-WindowSnapshot
+    foreach ($h in $now.Keys) {
+      if (-not $before.ContainsKey($h)) {
+        $t = $now[$h]
+        if ($t -and $t -notmatch '^(Program Manager|Default IME|MSCTFIME UI)$') {
+          return @{ hwnd = $h; title = $t }
+        }
+      }
+    }
+    Start-Sleep -Milliseconds 300
+  }
+  return $null
+}
+
+function Get-LaunchedWindow([int]$procId, [int]$TimeoutMs = 8000) {
+  # After launch, bind the new process's own window. Otherwise "Untitled -
+  # Notepad" can resolve to a window that was already open and the type lands
+  # in the wrong one.
+  $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+  while ((Get-Date) -lt $deadline) {
+    $l = Invoke-Win @('list', "pid:$procId") 15000
+    if ($l.ok) {
+      foreach ($line in ($l.out -split "`r?`n")) {
+        if ($line -match '^(0x[0-9A-Fa-f]+) \|.*\| ([^|]+)$') {
+          $t = $Matches[2].Trim()
+          if ($t -and $t -notmatch '^(Program Manager|Default IME|MSCTFIME UI)$') {
+            return @{ hwnd = $Matches[1]; title = $t }
+          }
+        }
+      }
+    }
+    Start-Sleep -Milliseconds 300
+  }
+  return $null
+}
+
+function Get-ScreenContext([string]$title, [string]$hwnd = '', [int]$MaxLines = 45) {
+  $r = if ($hwnd -or $title) { Invoke-SeeWindow $title $hwnd } else { Invoke-Win @('see', '--screen') 30000 }
   if (-not $r.ok) { return "SCREEN: (unavailable: $($r.err))" }
   $lines = @($r.out -split "`r?`n")
   if ($lines.Count -gt $MaxLines) { $lines = $lines[0..($MaxLines - 1)] }
@@ -385,7 +442,7 @@ Actions (action field):
   wait            - pause; ms
   uia             - press a control by name in the working window; word MUST be the control name
   uia-text        - read the control text of the working window
-  launch          - start an app or open a path/URL; text MUST be the program/path/URL
+  launch          - start an app or open a path/URL; text MUST be the program/path/URL. Its new window becomes the working window; do not open it twice.
   close           - close the working window
   none            - nothing useful to do this turn
 
@@ -453,7 +510,7 @@ function Invoke-AgentWorker([string]$id) {
     $duplicateBlocked = 0
     $noneNoAnswer = 0
     for ($step = 1; $step -le $maxSteps; $step++) {
-      $screen = Get-ScreenContext $title
+      $screen = Get-ScreenContext $title $workHwnd
       $active = Get-ActiveTitle
       $activeLine = if ($active) { "ACTIVE WINDOW: $active`n`n" } else { '' }
       $ctx = "TASK: $($meta.task)`n`n$activeLine" + "SCREEN:`n$screen`n`nRECENT ACTIONS:`n" + (($history | Select-Object -Last 5) -join "`n")
@@ -553,12 +610,15 @@ function Invoke-AgentWorker([string]$id) {
       $sig = "$($d.action)|$($d.word)|$($d.text)|$($d.key)|$($d.title)"
       if ($sig -eq $lastSig) { $sameCount++ } else { $lastSig = $sig; $sameCount = 1 }
       if ($sameCount -ge 3) {
-        throw "stuck: model repeated action '$d.action' with the same arguments 3 times ($sig)"
+        throw "stuck: model repeated action '$($d.action)' with the same arguments 3 times ($sig)"
       }
 
       $r = $null
+      # Once a handle is known, every verb targets that exact window. A title is
+      # only a lookup hint and several live windows can share one.
+      $target = if ($workHwnd) { "hwnd:$workHwnd" } else { '@' }
       switch ($d.action) {
-        'see'       { $r = if ($title) { Invoke-SeeWindow $title } else { Invoke-Win @('see', '--screen') 30000 } }
+        'see'       { $r = if ($workHwnd) { Invoke-SeeWindow $title $workHwnd } elseif ($title) { Invoke-SeeWindow $title } else { Invoke-Win @('see', '--screen') 30000 } }
         'window'    {
             $r = Invoke-SeeWindow $d.title
             if ($r.ok -and $r.out -match "title='([^']*)'") { $title = $Matches[1] } else { $title = $d.title }
@@ -570,13 +630,25 @@ function Invoke-AgentWorker([string]$id) {
         # handle when available. A screen-wide match can land in a user window.
         'find'      { $a = if ($workHwnd) { @('findtext', "hwnd:$workHwnd", $d.word) } elseif ($title) { @('findtext', '@', $d.word) } else { @('findtext', '--screen', $d.word) }; $r = Invoke-Win $a 30000 }
         'click'     { $a = if ($workHwnd) { @('findtext', "hwnd:$workHwnd", $d.word, '--click') } elseif ($title) { @('findtext', '@', $d.word, '--click') } else { @('findtext', '--screen', $d.word, '--click') }; if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
-        'type'      { $a = @('type', '@', $d.text); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
-        'keys'      { $a = @('keys', '@', $d.key); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
+        'type'      { $a = @('type', $target, $d.text); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
+        'keys'      { $a = @('keys', $target, $d.key); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
         'wait'      { Start-Sleep -Milliseconds ([int]$(if ($d.ms) { $d.ms } else { 500 })); $r = @{ ok = $true; out = 'waited' } }
-        'uia'       { $r = Invoke-Win @('uia-click', '@', $d.word) 30000 }
-        'uia-text'  { $r = Invoke-Win @('uia-text', '@') 30000 }
-        'launch'    { try { Start-Process $d.text; $r = @{ ok = $true; out = "launched $($d.text)" } } catch { $r = @{ ok = $false; out = ''; err = "$_" } } }
-        'close'     { $r = Invoke-Win @('close', '@') 30000 }
+        'uia'       { $r = Invoke-Win @('uia-click', $target, $d.word) 30000 }
+        'uia-text'  { $r = Invoke-Win @('uia-text', $target) 30000 }
+        'launch'    {
+            try {
+              $before = Get-WindowSnapshot
+              $p = Start-Process $d.text -PassThru
+              $r = @{ ok = $true; out = "launched $($d.text) pid=$($p.Id)" }
+              $lw = Get-NewWindow $before 10000
+              if (-not $lw) { $lw = Get-LaunchedWindow $p.Id 3000 }
+              if ($lw) {
+                $workHwnd = $lw.hwnd; $title = $lw.title
+                $r.out += " window=$($lw.hwnd) title='$($lw.title)'"
+              }
+            } catch { $r = @{ ok = $false; out = ''; err = "$_" } }
+          }
+        'close'     { $r = Invoke-Win @('close', $target) 30000 }
         default     { $r = @{ ok = $false; out = ''; err = "unknown action $($d.action)" } }
       }
       $res = if ($r.ok) { $r.out } else { 'ERR: ' + $r.err }

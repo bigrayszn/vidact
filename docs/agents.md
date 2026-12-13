@@ -22,7 +22,10 @@ Each turn the agent:
    `uia-text`, `launch`, `close`, `none`). It cannot invent verbs or free-form
    pixels. The runner validates the field each action needs (`title`, `word`,
    `text`, or `key`) and never executes a blank action.
-3. **Acts** through `win.ps1` (in the working window `@` when one is set).
+3. **Acts** through `win.ps1` (in the working window `@` when one is set),
+   bound to the window's **exact handle**. Several windows can share a title
+   (every Notepad is "Untitled - Notepad"), so the handle, not the title, is
+   what `type`, `keys`, `uia`, `uia-text`, `close` and later reads use.
 4. **Answers or fails** — it sets `done=true` and puts the verified result in
    the `answer` field. If it runs out of `--max-steps` with no answer, the job
    is marked `failed`. A reply that is not valid JSON gets one short retry,
@@ -195,6 +198,12 @@ and marks the job stopped.
 - **Parallel subagents share one model.** Kilo runs one model at a time; when
   two subagents ask for it together the router answers *model limit reached*.
   That is treated as "wait for the other load", not a failure, so both jobs run.
+- **Handle-bound work.** A title is only a lookup hint: once a window is read,
+  later reads and input target its handle. This is what stops "Untitled -
+  Notepad" from meaning a different, empty Notepad.
+- **Launch binds its window.** After `launch`, the window that did not exist a
+  moment ago becomes the working window (snapshot diff, with the launcher pid
+  as fallback), so the first `type` lands in the app that was just opened.
 - **Read-only tasks end.** When the task is a question (read/say/list/which/…)
   and the model leaves the sentence in `thought` with `answer` empty, one nudge
   is given, then that sentence is accepted as the result.
