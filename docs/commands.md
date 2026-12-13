@@ -10,6 +10,16 @@ Each command prints progress lines and ends with **one result line**. The result
 line is the part to trust. Exit code is `0` on success and non-zero when the
 verb throws.
 
+There are 24 verbs:
+
+```
+list active find focus type keys click rect move close shot wait see ocr
+findtext run clip-get clip-set clip-restore uia uia-text uia-click uia-set
+elevate
+```
+
+An unknown verb prints that list.
+
 ## Selectors
 
 A selector names a window. Accepted forms:
@@ -23,9 +33,11 @@ A selector names a window. Accepted forms:
 | class name | `class:Notepad` | windows of that class |
 | title substring | `Notepad` | any visible title containing it (case-insensitive) |
 | title wildcard | `*Notepad` | glob match on the title |
+| last window | `@` or `last` | the window the previous command resolved |
 
 `--first` takes the first match instead of refusing when several match.
-`--force` lets `type` and `click` accept a non-explicit selector (dangerous).
+`--force` lets `type`, `click`, `keys`, `close`, `uia-click` and `uia-set`
+accept a non-explicit selector (dangerous).
 `--bg` runs the input verbs (`type`, `keys`, `click`, `findtext`) without taking
 focus; see [Background mode](#background-mode---bg) below.
 
@@ -33,75 +45,97 @@ focus; see [Background mode](#background-mode---bg) below.
 
 ## Eyes
 
-### `look`
-Read the whole desktop. Each line is `[x,y] text`, where x,y is the screen
-coordinate of the first word of that line.
+### `see [selector] [--behind]`
+
+Read one window and print its text with coordinates. Each line is `[x,y] text`,
+where x,y is the screen coordinate of the first word of that line, so the word
+can be clicked directly.
 
 ```powershell
-& $w look
+& $w see 0x1A2B4C
 ```
 
 ```
-look screen=2560x1600 lines=71 words=251 scale=1 ms=825
+see hwnd=0x1A2B4C title='The quick brown fox - Notepad' lines=2 words=10 scale=2 ms=418
 [36,74] File
 [40,136] The quick brown fox jumps over 12 lazy dogs.
 ```
 
-### `lookwin <selector> [--behind]`
-Read one window with coordinates. `--behind` captures a covered window without
-raising it (falls back to an error if the app cannot be captured that way).
+`--behind` captures a covered window without raising it (it reports an error if
+the app cannot be captured that way).
+
+### `see --screen`
+
+Read the whole desktop the same way.
 
 ```powershell
-& $w lookwin Notepad
-& $w lookwin 0x1A2B4C --behind
+& $w see --screen
 ```
 
-### `see [selector] [--screen]`
-`see` with no argument or `--screen` is the desktop; `see <selector>` is one
-window. Kept for compatibility with early agents.
+```
+see screen=2560x1600 lines=71 words=251 scale=1 ms=825
+[36,74] File
+```
+
+`see` with no argument also reads the screen.
 
 ### `ocr <selector> [--behind] [--scale N]`
-Print the text lines of a window, then `ocr=ok lines=N words=N ...`.
+
+Print the text lines of one window, without coordinates, then a result line.
+
+```powershell
+& $w ocr 0x1A2B4C
+```
+
+```
+The quick brown fox jumps over 12 lazy dogs.
+PRESS ME
+ocr=ok lines=2 words=10 0x1A2B4C scale=2 ms=418
+```
 
 ### `ocr --screen [--scale N]`
-Text lines of the whole screen.
+
+Text lines of the whole screen: `ocr=ok lines=71 words=251 screen scale=1 ms=812`.
+If nothing is read the line says `ocr=empty`.
 
 ### `ocr --file <image> [--scale N]`
+
 Text lines of any picture: PNG, JPG, a saved screenshot, a photo.
-
-### `findword <words...>`
-Find text on the screen. Searches the screen first, then each visible window, so
-overlapping windows do not hide the label.
-
-```
-found='Save' at=812,146 on the screen
-found='lazy' at=636,150 in window '*The quick brown fox ... - Notepad'
-```
-
-### `clickword <words...>`
-Same search, then focus the window (if the match came from one) and click the
-match.
-
-```
-found='Save' at=812,146 click=ok cursor=812,146 on the screen
-```
-
-### `findwordwin <selector> <words...>`
-Find inside one window only.
-
-### `clickwordwin <selector> <words...>`
-Find inside one window, focus it, click the match. This is the most reliable
-"press a button by its label" command.
+`ocr=ok lines=2 words=6 file=C:\Temp\shot.png scale=2 ms=430`.
 
 ### `findtext <selector> <words...> [--click]`
-Lower-level variant of `findwordwin`.
+
+Find text inside one window and print where it is. With `--click` it focuses the
+window and clicks the match. An exact handle or `hwnd:0x...` is required on
+`--click`, because a click must not land in another window.
+
+```powershell
+& $w findtext hwnd:0x1A2B4C PRESS ME
+& $w findtext hwnd:0x1A2B4C PRESS ME --click
+```
+
+```
+found='PRESS ME' at=90,120
+found='PRESS ME' at=90,120 click=ok cursor=90,120
+```
+
+This is the most reliable "press a button by its label" command. A phrase still
+matches when OCR wraps it across lines.
 
 ### `findtext --screen <words...> [--click]`
-Lower-level variant of `findword`.
+
+Search the whole desktop first. Use it only when you do not know the window: a
+match can belong to any window on the screen.
+
+```
+found='Save' at=812,146 on=screen
+found='Save' at=812,146 click=ok cursor=812,146
+```
 
 ### `uia <selector> [--max N]`
+
 List UI Automation controls with names, control types and automation ids. Better
-than OCR for real buttons and fields.
+than OCR for real buttons and fields. `--max` defaults to 60.
 
 ```
 - Pane "PRESS ME" id=1183538
@@ -109,23 +143,39 @@ uia count=1 0x1A2B4C
 ```
 
 ### `uia-text <selector>`
-Read a window through UI Automation text/value patterns.
 
-### `uia-click <selector> <name>`
-Invoke a control by name. Prefers InvokePattern, then SelectionItem, then a click
-at the control center.
+Read a window through UI Automation text/value patterns, then `uia-text chars=N`.
+
+### `uia-click <selector> <name> [--inside <parent>]`
+
+Invoke a control by name. It prefers InvokePattern, then SelectionItem, then
+Toggle, then a posted click to the control's own window, then a screen click at
+the control center. `--inside` searches inside one named control only, which is
+how you reach a button that appears only when its parent tab is active.
+
+```
+uia-click=ok name=Save type=Button how=invoked gone=no
+uia-click=ok name=Close Tab type=Button how=selected parent_gone=yes
+uia-click=failed name=Save type=Button (no pattern works and no safe place to click)
+```
 
 ### `uia-set <selector> <name> <value>`
-Set the value of a named field, then read it back: `uia-set=ok` or `differs`.
 
-### `shot <selector> <path.png>`
-Save a picture of a window: `shot=ok bytes=10002 file=...`.
+Set the value of a named field, then read it back:
+`uia-set=ok name=Address chars=7` or `uia-set=differs`.
+
+### `shot <selector> [path.png] [--file <path>]`
+
+Save a picture of a window: `shot=ok bytes=10002 file=C:\Temp\shot.png`. The path
+may be the second word or follow `--file`. Without a path the file goes to
+`%TEMP%\vidact-shot-<HWND>.png`.
 
 ---
 
 ## Hands
 
 ### `list [filter] [--all]`
+
 List visible windows (or all windows with `--all`), optionally filtered by a
 selector. One line per window:
 
@@ -137,33 +187,42 @@ count=1
 Columns: handle, pid, process, class, state, `x,y wxh`, title.
 
 ### `active`
-The window with keyboard focus. Useful to check what a click or key will hit.
+
+The window with keyboard focus: one window line. Useful to check what a click or
+key will hit.
 
 ### `find <selector>`
-Resolve a selector to one window and print `hwnd=0x...`.
+
+Resolve a selector to one window, print its line, then `hwnd=0x1A2B4C`.
 
 ### `focus <selector>`
-Bring a window to the front: `focus=True 0x... title`.
 
-`focus --bg` always refuses: `focus=refused ... mode=bg
+Bring a window to the front: `focus=True 0x1A2B4C Untitled - Notepad`.
+
+`focus --bg` always refuses: `focus=refused 0x1A2B4C mode=bg
 reason=background_runs_never_take_focus`. Background runs never steal focus.
 
 ### `type <0xHWND> <text> [--delay ms]`
+
 Focus the window and type. Requires an exact handle. Default delay is 12 ms per
 key.
 
 ```
-type=ok 0x1A2B4C chars=8 verified=yes
-type=sent 0x1A2B4C chars=8 verified=no
+type=ok 0x1A2B4C chars=8 verified=yes how=input
+type=ok 0x1A2B4C chars=8 verified=yes how=posted
+type=sent 0x1A2B4C chars=8 verified=no how=posted
 ```
 
-`verified=yes` means the text is readable back. `verified=no` means keys were
-sent but nothing changed: do not claim success.
+`how=input` means the keys went through the keyboard queue. `how=posted` means
+another app held the foreground, so the text was posted to the window's own
+control. `verified=yes` means the text is readable back. `verified=no` means keys
+were sent but nothing changed: do not claim success.
 
 With `--bg` the text is posted to the window without focusing it, and the result
 carries `mode=bg`: `type=ok 0x1A2B4C chars=8 verified=yes mode=bg`.
 
 ### `keys <0xHWND> <combo>`
+
 Send a key combination. Syntax follows SendKeys: `^` Ctrl, `%` Alt, `+` Shift,
 `{ENTER}`, `{TAB}`, `{F4}`, and so on.
 
@@ -181,31 +240,36 @@ the combo is posted to the window's own control instead, the result carries
 says `keys=delivered ... effect=none`.
 
 ### `click <0xHWND> <x> <y> [--cursor]`
+
 Click inside a window. Without `--cursor` the click is posted to the window;
 with it the real pointer moves and clicks. `--cursor` and `--bg` together are
 refused (`reason=cursor_needs_foreground`).
 
 ```
-click=posted 0x1A2B4C at=120,40 into=0x1A2B4E
+click=posted 0x1A2B4C at=120,40 into=0x1A2B4E class=Button where=control
 click=ok 0x1A2B4C at=120,40 cursor=312,140
 click=outside 0x1A2B4C at=900,900
 ```
 
+`where=control` means a real control got the click. `where=frame` means there was
+no control under the point, so only the window got it.
+
+### `rect <selector>`
+
+Read the window rectangle: `rect=100,100 800x600`.
+
 ### `move <0xHWND> <x> <y> [width height]`
+
 Move and optionally resize, then read the new rectangle back.
 
 ```
 move=ok rect=100,100 800x600 0x1A2B4C
 ```
 
-### `state <0xHWND> min|max|normal`
-Change window state and confirm it:
-
-```
-state=ok now=max 0x1A2B4C
-```
+The result is `move=differs` when the window did not end up where it was asked.
 
 ### `close <selector>`
+
 Ask the window to close, wait up to one second, and confirm:
 
 ```
@@ -213,27 +277,57 @@ close=ok 0x1A2B4C Untitled - Notepad
 close=blocked 0x1A2B4C notes.txt - Notepad     # e.g. a save prompt is open
 ```
 
+`close` needs an explicit handle, like the other input verbs.
+
 ### `wait <selector> <seconds>`
-Wait for a window to appear.
+
+Wait for a window to appear. The default wait is 10 seconds.
+
+```
+wait=found 0x1A2B4C Untitled - Notepad
+```
+
+It throws `No window matched '...' in N seconds.` when the window never appears.
 
 ### `run <program|file|url>`
-Start an app, open a file with its default app, or open a URL.
+
+Start an app, open a file with its default app, or open a URL. It does not wait.
 
 ```
 run=ok pid=1234 notepad
 ```
 
-### `clip-get` / `clip-set <text>`
-Clipboard read and write. `clip-set` reads the value back: `clip-set=ok`.
+### `clip-get`, `clip-set <text> [--hold ms]`, `clip-restore [file]`
+
+Clipboard read, write and restore. `clip-set` saves the old text first.
+
+```
+clip_text='hello' chars=5
+clip=set chars=5 restored=no (run: clip-restore) backup=C:\Users\you\AppData\Local\Temp\Vidact\clipboard\clip-20261213-110000-000.txt
+clip=set chars=5 restored=yes after=800ms backup=C:\...
+clip=restored chars=5 from=C:\...
+```
+
+`clip-get` prints newlines as ` / ` on the one result line. `--hold` waits for a
+paste and then puts the old text back. `clip-restore` with no argument uses the
+latest backup.
 
 ### `--batch <file>`
+
 Run one command per line. Blank lines and lines starting with `#` are skipped.
+With no file, `--batch` reads the verbs from the pipe.
 
 ```
 list Notepad
 # this is a comment
-lookwin Notepad
+see 0x1A2B4C
 ```
+
+### `--session`
+
+One PowerShell process serves many verbs. It prints `__READY__`, then reads a
+command line, prints the result, prints `__END__`, and repeats. The compiled code
+and the last window stay loaded. This is what `agent.ps1` uses.
 
 ---
 
@@ -297,7 +391,7 @@ Any verb in this document. The flags of the inner verb are preserved.
 & $w elevate list Taskmgr
 & $w elevate type 0x1A2B "hello"
 & $w elevate keys 0x1A2B "^s"
-& $w elevate clickword Save
+& $w elevate findtext 0x1A2B Save --click
 & $w elevate uia-click 0x1A2B "End task"
 ```
 
@@ -328,9 +422,9 @@ Every call is appended to `%LOCALAPPDATA%\Vidact\elevated.log`:
 
 | Operation | Normal process | Needs `elevate` |
 | --- | --- | --- |
-| `look` (desktop pixels) | yes | no |
-| `uia-text`, `uia` (read) | yes | no |
-| `lookwin` (per-window capture) | no, reports it | yes |
+| `see --screen` (desktop pixels) | yes | no |
+| `uia`, `uia-text` (read) | yes | no |
+| `see <0xHWND>`, `ocr <0xHWND>` | no, reports it | yes |
 | `type`, `keys`, `click` | no, reports `verified=no` | yes |
 | `close` | often blocked | yes |
 
@@ -407,6 +501,7 @@ wrap this runner (distinct from the model-driven `agent_*` tools).
 | `blocked` | A close was refused (save prompt, modal dialog). |
 | `refused` | The verb refused on purpose. `reason=` says why (e.g. `focus --bg`). |
 | `differs` | The window did not end up in the requested state. |
+| `empty` | `ocr` read no text. |
 | `verified=yes` | The expected text is readable back. |
 | `verified=changed` | Something in the window changed. |
 | `verified=no` | Nothing changed. |
@@ -417,10 +512,19 @@ If a result is not `ok`/`verified=yes`, treat the action as **not done**.
 
 ## Safety rules
 
-1. `type` and `click` demand an exact handle or `pid:`. A bare title is refused
-   so a model cannot type into the wrong window.
+1. `type`, `click`, `keys`, `close`, `uia-click` and `uia-set` demand an exact
+   handle or `pid:`. A bare title is refused so a model cannot type into the
+   wrong window.
 2. `keys` refuses to claim success on a non-focused window.
 3. `close` reports `blocked` instead of pretending the app closed.
 4. `uia-set` reads the field back and reports `differs` if the value did not take.
 5. The self-test only touches windows it starts itself.
 6. Background (`--bg`) runs never take focus: `focus --bg` is refused outright.
+
+---
+
+## No window-state verb
+
+There is no `state` verb. `move` sets the position and size of a window, and
+nothing in this toolkit maximizes or minimizes a window. Do not tell a model to
+maximize with `state`.

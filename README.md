@@ -1,6 +1,6 @@
 # Vidact
 
-**Version 1.4.4** · [CHANGELOG.md](CHANGELOG.md)
+**Version 1.4.5** · [CHANGELOG.md](CHANGELOG.md)
 
 **Eyes and hands for any Windows app.** See what a window shows, read it, click
 it, type into it, and let background agents do long jobs without taking over

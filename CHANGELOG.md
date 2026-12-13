@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.5 — 2026-12-13
+
+**Fresh installs get the job tools and the tuner.**
+
+### Fixed
+- `install.ps1` copied `agent.ps1` but not `jobs.ps1`, so on a fresh install the
+  MCP `job_run`/`job_status`/`job_log`/`job_wait`/`job_stop` tools pointed at a
+  file that was not there. It now copies `jobs.ps1` and `kilo-tune.ps1` too, and
+  prints the tuning command at the end.
+- Verified by installing to a clean temporary folder: all nine files present,
+  MCP resolved beside the toolkit, installer output correct.
+
+---
+
 ## 1.4.4 — 2026-12-13
 
 **Docs match the shipped server.**
