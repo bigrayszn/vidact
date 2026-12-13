@@ -14,7 +14,9 @@ Each turn the agent:
 
 1. **Looks** — `see --screen` for the whole desktop, or `see <window> --behind`
    for the working window (covered windows are captured without raising them),
-   every line prefixed with the screen pixel `[x,y]` of its first word.
+   every line prefixed with the screen pixel `[x,y]` of its first word. The
+   context also names the **ACTIVE WINDOW**, read from Win32 each turn, so
+   "which window is in front" is answered instead of guessed.
 2. **Decides one action** — the model is schema-locked to a fixed action list
    (`see`, `window`, `find`, `click`, `type`, `keys`, `wait`, `uia`,
    `uia-text`, `launch`, `close`, `none`). It cannot invent verbs or free-form
@@ -187,6 +189,15 @@ and marks the job stopped.
 - **Guarded loops.** Missing action fields are rejected, the same action three
   times in a row fails the job, and already-verified text is not retyped until
   a readback shows it absent.
+- **Ambiguous titles resolve.** Windows Terminal exposes one window per tab with
+  the same title. When a read answers *matched N windows*, the agent takes the
+  first match (`--first`) and proves it from the readback instead of failing.
+- **Parallel subagents share one model.** Kilo runs one model at a time; when
+  two subagents ask for it together the router answers *model limit reached*.
+  That is treated as "wait for the other load", not a failure, so both jobs run.
+- **Read-only tasks end.** When the task is a question (read/say/list/which/…)
+  and the model leaves the sentence in `thought` with `answer` empty, one nudge
+  is given, then that sentence is accepted as the result.
 - **Bounded and honest.** `--max-steps` caps runaway loops; exhausting them
   without a verified answer records `status=failed` with an `incomplete:`
   error. Every step is logged.

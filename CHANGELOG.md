@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.4.6 — 2026-12-13
+
+**Capability fixes found by running subagents in parallel.**
+
+### Added
+- The per-turn context now starts with `ACTIVE WINDOW:` — the real foreground
+  window title, read from Win32. "Which window is in front" is answered from
+  that line instead of guessed from OCR.
+- Read-only questions (read/say/list/which/what/…) get one nudge to put the
+  result in `answer`; if it is still only in `thought`, that sentence is the
+  result. No more five empty `none` turns and a failed job.
+
+### Fixed
+- Two subagents starting together on Kilo failed with *model limit reached*:
+  the router runs one model, and the second load raced the first. A failed load
+  is now retried while polling until the model reports `loaded`; a chat that
+  still hits *model limit* retries twice after re-checking.
+- A title matching several windows (Windows Terminal exposes one per tab) made
+  every read fail. Ambiguous reads now take the first match (`--first`); the
+  readback proves which window it was.
+
+### Verified
+- `sub "…" "…" --parallel --bg` with no flags: both subagents `done` in 1 step
+  each, correct active-window answer, Kilo 4B.
+- Single ambiguous task: `done` in 2 steps with the correct window name.
+
+---
+
 ## 1.4.5 — 2026-12-13
 
 **Fresh installs get the job tools and the tuner.**

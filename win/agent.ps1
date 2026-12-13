@@ -121,17 +121,36 @@ function Invoke-SeeWindow([string]$title) {
     return @{ ok = $false; out = ''; err = 'window action requires a non-empty title' }
   }
   $r = Invoke-Win @('see', $title, '--behind') 30000
+  # A process can expose many windows with the same title (Windows Terminal
+  # does: one per tab). The guard refuses to guess, so take the first match and
+  # let the readback prove which one it is.
+  if (-not $r.ok -and $r.err -match 'matched \d+ windows') {
+    $r = Invoke-Win @('see', $title, '--behind', '--first') 30000
+  }
   $words = 0
   if ($r.ok -and $r.out -match 'words=(\d+)') { $words = [int]$Matches[1] }
   if ($r.ok -and $words -gt 0) { return $r }
   # PrintWindow can be stale/blank for some WinUI/Electron windows. Auto uses
   # live pixels for a foreground window and PrintWindow for a covered one.
   $auto = Invoke-Win @('see', $title) 30000
+  if (-not $auto.ok -and $auto.err -match 'matched \d+ windows') {
+    $auto = Invoke-Win @('see', $title, '--first') 30000
+  }
   $autoWords = 0
   if ($auto.ok -and $auto.out -match 'words=(\d+)') { $autoWords = [int]$Matches[1] }
   if ($auto.ok -and $autoWords -gt 0) { return $auto }
   if ($r.ok) { return $r }
   return $auto
+}
+
+function Get-ActiveTitle {
+  # The screen text alone does not say which window is in front; a small model
+  # then guesses or reads the wrong window. Ask Win32 directly, once per turn.
+  $r = Invoke-Win @('active') 15000
+  if (-not $r.ok -or -not $r.out) { return '' }
+  $line = ($r.out -split "`r?`n")[0].Trim()
+  if ($line -match '\| ([^|]+)$') { return $Matches[1].Trim() }
+  return $line
 }
 
 function Get-ScreenContext([string]$title, [int]$MaxLines = 45) {
@@ -170,14 +189,23 @@ function Connect-KiloModel($ep, [string]$model) {
     throw ("Kilo has no model '{0}'. Known: {1}" -f $model, (($list.data | ForEach-Object { $_.id }) -join ', '))
   }
   if ($m.status.value -eq 'loaded') { return }
-  $body = @{ model = $model } | ConvertTo-Json
-  Invoke-RestMethod -Method Post "$($ep.base)/models/load" -Headers $ep.hdr -ContentType 'application/json' -Body $body -TimeoutSec 300 | Out-Null
-  for ($i = 0; $i -lt 90; $i++) {
+  # Another subagent may be loading the same model at this instant. Kilo runs one
+  # model at a time (--models-max 1) and answers "model limit reached"; that is
+  # not a failure, it means "wait until the other load finishes".
+  $loadErr = $null
+  try {
+    $body = @{ model = $model } | ConvertTo-Json
+    Invoke-RestMethod -Method Post "$($ep.base)/models/load" -Headers $ep.hdr -ContentType 'application/json' -Body $body -TimeoutSec 300 | Out-Null
+  } catch { $loadErr = $_.Exception.Message }
+  for ($i = 0; $i -lt 120; $i++) {
     Start-Sleep -Seconds 2
-    $s = @((Invoke-RestMethod "$($ep.base)/v1/models" -Headers $ep.hdr -TimeoutSec 10).data |
-      Where-Object { $_.id -eq $model })[0]
-    if ($s -and $s.status.value -eq 'loaded') { return }
+    try {
+      $s = @((Invoke-RestMethod "$($ep.base)/v1/models" -Headers $ep.hdr -TimeoutSec 10).data |
+        Where-Object { $_.id -eq $model })[0]
+      if ($s -and $s.status.value -eq 'loaded') { return }
+    } catch { }
   }
+  if ($loadErr) { throw ("Kilo model '{0}' did not load: {1}" -f $model, $loadErr) }
   throw "Kilo model '$model' did not finish loading"
 }
 
@@ -269,7 +297,21 @@ function Invoke-Chat([string]$engine, [string]$model, [string]$system, [string]$
     # Send bytes: PowerShell 5.1 otherwise encodes a JSON string body as ASCII
     # and mangles every non-ASCII glyph the OCR saw.
     $bytes = [Text.Encoding]::UTF8.GetBytes($body)
-    $resp = Invoke-RestMethod -Method Post -Uri "$($ep.base)/v1/chat/completions" -Headers $ep.hdr -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 300
+    $resp = $null
+    for ($try = 0; $try -lt 3; $try++) {
+      try {
+        $resp = Invoke-RestMethod -Method Post -Uri "$($ep.base)/v1/chat/completions" -Headers $ep.hdr -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 300
+        break
+      } catch {
+        $msg = $_.Exception.Message
+        if ($try -lt 2 -and $msg -match 'model limit|loading|try again') {
+          Start-Sleep -Seconds 5
+          Connect-KiloModel $ep $model
+          continue
+        }
+        throw
+      }
+    }
     return [string]$resp.choices[0].message.content
   }
   $body = @{
@@ -329,6 +371,8 @@ function Get-SystemPrompt {
   @"
 You are Vidact, an agent with real eyes and hands on a Windows PC.
 Each turn you see the screen as OCR lines, each prefixed [x,y] = screen pixel of the first word.
+The context starts with ACTIVE WINDOW: the title of the window in front right now.
+If a task asks which window is active/in front, answer from that line; do not read a window to find out.
 Call exactly one action per turn, then look again. Prefer text actions; never guess pixels.
 
 Actions (action field):
@@ -387,6 +431,10 @@ function Invoke-AgentWorker([string]$id) {
     $model = if ($meta.model) { $meta.model } else { Get-DefaultModel }
     $engine = Resolve-Engine $(if ($meta.engine) { [string]$meta.engine } else { $script:DefaultEngine }) $model
     $maxSteps = if ($meta.maxSteps) { [int]$meta.maxSteps } else { 12 }
+    # Read-only tasks are answered from what is already on screen; a small model
+    # often puts that sentence in `thought` and leaves `answer` empty. Knowing
+    # the task is read-only lets the loop accept it instead of looping.
+    $readOnlyTask = [bool]([string]$meta.task -match '^\s*(read|say|list|which|what|who|where|when|count|name|tell|describe|report|check|identify|is |are |does |do |how many)')
     & $log "[$id] engine=$engine model=$model max-steps=$maxSteps"
     # Background jobs deliver type/keys/click through win.ps1 --bg (posted
     # messages): the worker is hidden AND the target windows are never focused.
@@ -403,9 +451,12 @@ function Invoke-AgentWorker([string]$id) {
     $lastTypedKey = ''
     $verifiedText = ''
     $duplicateBlocked = 0
+    $noneNoAnswer = 0
     for ($step = 1; $step -le $maxSteps; $step++) {
       $screen = Get-ScreenContext $title
-      $ctx = "TASK: $($meta.task)`n`nSCREEN:`n$screen`n`nRECENT ACTIONS:`n" + (($history | Select-Object -Last 5) -join "`n")
+      $active = Get-ActiveTitle
+      $activeLine = if ($active) { "ACTIVE WINDOW: $active`n`n" } else { '' }
+      $ctx = "TASK: $($meta.task)`n`n$activeLine" + "SCREEN:`n$screen`n`nRECENT ACTIONS:`n" + (($history | Select-Object -Last 5) -join "`n")
       if ($sameCount -ge 2) { $ctx += "`n`nNOTE: you repeated '$lastSig' $sameCount times. Stop repeating it: act on the window you already read next, or (only if the result is verified on screen) finish with done=true and answer=<verified result>." }
       if ($verifiedText) { $ctx += "`n`nVERIFIED READBACK: the working window now contains '$verifiedText'. Finish now: action=none, done=true, answer=<one sentence saying the text is present>." }
       elseif ($lastTypedText) { $ctx += "`n`nPENDING VERIFY: '$lastTypedText' was already typed and win.ps1 reported verified=yes. Next, read the same window back with see/window/uia-text. Do not type the same text again unless that readback shows it is absent." }
@@ -438,8 +489,17 @@ function Invoke-AgentWorker([string]$id) {
           & $log '    (none with no answer; accepted the thought after a successful read)'
           break
         }
-        & $log '    (none with no answer; asking again)'
-        [void]$history.Add('- invalid: action=none, done=false, and answer was empty')
+        # Read-only task: the screen (and the ACTIVE WINDOW line) already holds
+        # the answer. Give one nudge to put it in `answer`; if the next none
+        # still carries it only in `thought`, that sentence is the result.
+        if ($readOnlyTask -and $noneNoAnswer -ge 1 -and $d.thought -and ([string]$d.thought).Trim()) {
+          $finish = ([string]$d.thought).Trim()
+          & $log '    (none with no answer; accepted the thought for a read-only task)'
+          break
+        }
+        $noneNoAnswer++
+        & $log '    (none with no answer; asking for the sentence)'
+        [void]$history.Add('- invalid: action=none, done=false, and answer was empty. Put one concrete result sentence in answer, taken from ACTIVE WINDOW or SCREEN.')
         continue
       }
 
