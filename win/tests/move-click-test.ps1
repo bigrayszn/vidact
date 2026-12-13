@@ -33,10 +33,12 @@ function GetRect {
 Add-Type -AssemblyName System.Windows.Forms
 $startCursor = [System.Windows.Forms.Cursor]::Position
 
+# A name of its own: a window left by an older run must never be the target.
+$name = 'winctl-moveclick-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
 if (Test-Path $log) { Remove-Item -LiteralPath $log -Force }
-Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $app, '-Log', $log | Out-Null
+Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $app, '-Log', $log, '-Name', $name | Out-Null
 
-$found = (W wait 'winctl-clicktest' 20) -join ' '
+$found = (W wait $name 20) -join ' '
 if ($found -notmatch '0x') { throw 'test window did not open' }
 $hwnd = [regex]::Match($found, '0x[0-9A-Fa-f]+').Value
 $target = "hwnd:$hwnd"
@@ -63,11 +65,15 @@ $r2 = GetRect $target
 Write-Output ("   rect now: {0},{1} {2}x{3}" -f $r2.X, $r2.Y, $r2.W, $r2.H)
 $results['move and resize'] = (([Math]::Abs($r2.X - 120) -le 2) -and ([Math]::Abs($r2.Y - 120) -le 2) -and ([Math]::Abs($r2.W - 620) -le 4) -and ([Math]::Abs($r2.H - 420) -le 4))
 
-# Button sits at client 30,30 with size 200x80 in every size.
-$buttonX = 120
-$buttonY = 70
-$formX = 520
-$formY = 300
+# Points come from the live window, so they are right at any display scaling.
+. (Join-Path $here 'window-points.ps1')
+$size = Get-ClientSize $hwnd
+$button = Get-ControlCenter $hwnd 'PRESS ME'
+if (-not $button) { throw 'no PRESS ME button in the test window' }
+$buttonX = $button.X
+$buttonY = $button.Y
+$formX = $size.W - 50
+$formY = $size.H - 40
 
 Write-Output ''
 Write-Output '-- default click on the button'

@@ -15,6 +15,8 @@
     agent.ps1 logs   <id> [--tail N]
     agent.ps1 wait   <id> [--timeout S]
     agent.ps1 stop   <id>
+    agent.ps1 models
+    agent.ps1 check [--model M] [--task T] [--max-steps N]
 
   Jobs live in %LOCALAPPDATA%\Vidact\jobs\<id>\  (meta.json, log.txt, result.json)
   Override the toolkit with VIDACT_PS1, the model with VIDACT_MODEL.
@@ -171,11 +173,14 @@ function Invoke-Chat([string]$model, [string]$system, [string]$user) {
   return [string]$resp.message.content
 }
 
+# Read the JSON object out of a reply. Models add prose or cut the tail, so take
+# the outer {...} and parse that. A reply with no object gives $null.
 function ConvertFrom-ModelText([string]$txt) {
   if (-not $txt) { return $null }
   $clean = ($txt -replace '^```(json)?', '' -replace '```\s*$', '').Trim()
   $a = $clean.IndexOf('{')
   if ($a -lt 0) { return $null }
+  # Try the last brace first, then walk back while the JSON will not parse.
   $b = $clean.LastIndexOf('}')
   while ($b -gt $a) {
     try { return ($clean.Substring($a, $b - $a + 1) | ConvertFrom-Json) } catch { }
@@ -189,6 +194,8 @@ function Set-ModelField($obj, [string]$name, $value) {
   else { $obj | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force }
 }
 
+# One model turn. A reply that does not parse gets one short retry, then a hard
+# failure. It never becomes a result: broken JSON must not look like success.
 function Invoke-Model([string]$model, [string]$system, [string]$user) {
   $txt = Invoke-Chat $model $system $user
   $d = ConvertFrom-ModelText $txt
@@ -228,6 +235,8 @@ A successful 'window' read already made the window the working window. Do not
 repeat 'window' for the same title; act next (type/keys/click/uia), then verify.
 Never leave the field your action needs empty. If an action returns screen text
 for the wrong window, use 'window' again with the exact title from the task.
+type adds text at the cursor. Do not type the same text twice.
+find and click look in the working window when one is set.
 Finish: set done=true and put ONE short verified result sentence in answer.
 Keep thought short (at most 15 words). Never copy the screen into thought or answer.
 Set done=true only when the task is verified complete (you saw the result on screen).
@@ -264,6 +273,7 @@ function Invoke-AgentWorker([string]$id) {
     $system = Get-SystemPrompt
     $history = New-Object System.Collections.ArrayList
     $title = ''
+    $workHwnd = ''
     $finish = $null
     $lastSig = ''
     $sameCount = 0
@@ -278,6 +288,9 @@ function Invoke-AgentWorker([string]$id) {
       if ($sameCount -ge 2) { $ctx += "`n`nNOTE: you repeated '$lastSig' $sameCount times. Stop repeating it: act on the window you already read next, or (only if the result is verified on screen) finish with done=true and answer=<verified result>." }
       if ($verifiedText) { $ctx += "`n`nVERIFIED READBACK: the working window now contains '$verifiedText'. Finish now: action=none, done=true, answer=<one sentence saying the text is present>." }
       elseif ($lastTypedText) { $ctx += "`n`nPENDING VERIFY: '$lastTypedText' was already typed and win.ps1 reported verified=yes. Next, read the same window back with see/window/uia-text. Do not type the same text again unless that readback shows it is absent." }
+      # Near the end, a small model keeps working and never answers. Say it plainly.
+      $left = $maxSteps - $step + 1
+      if ($left -le 3 -and -not $verifiedText) { $ctx += "`n`nNOTE: $left turn(s) left. If the task is done and verified, answer now: done=true, answer=<result>." }
       $d = Invoke-Model $model $system $ctx
       $meta.steps = $step; Write-Meta $meta
       & $log ("[{0}] step {1}: {2} {3}" -f $id, $step, $d.action, $(if ($d.done) { '(done)' } else { '' }))
@@ -355,9 +368,17 @@ function Invoke-AgentWorker([string]$id) {
       $r = $null
       switch ($d.action) {
         'see'       { $r = if ($title) { Invoke-SeeWindow $title } else { Invoke-Win @('see', '--screen') 30000 } }
-        'window'    { $r = Invoke-SeeWindow $d.title; if ($r.ok -and $r.out -match "title='([^']*)'") { $title = $Matches[1] } else { $title = $d.title } }
-        'find'      { $a = if ($title) { @('findtext', '@', $d.word) } else { @('findtext', '--screen', $d.word) }; $r = Invoke-Win $a 30000 }
-        'click'     { $a = if ($title) { @('findtext', '@', $d.word, '--click') } else { @('findtext', '--screen', $d.word, '--click') }; if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
+        'window'    {
+            $r = Invoke-SeeWindow $d.title
+            if ($r.ok -and $r.out -match "title='([^']*)'") { $title = $Matches[1] } else { $title = $d.title }
+            # Remember the handle: a bare title is refused for find and click.
+            $hm = [regex]::Match([string]$r.out, 'hwnd=(0x[0-9A-Fa-f]+)')
+            $workHwnd = if ($hm.Success) { $hm.Groups[1].Value } else { '' }
+        }
+        # Find and click stay inside the working window when one is known, by
+        # handle when available. A screen-wide match can land in a user window.
+        'find'      { $a = if ($workHwnd) { @('findtext', "hwnd:$workHwnd", $d.word) } elseif ($title) { @('findtext', '@', $d.word) } else { @('findtext', '--screen', $d.word) }; $r = Invoke-Win $a 30000 }
+        'click'     { $a = if ($workHwnd) { @('findtext', "hwnd:$workHwnd", $d.word, '--click') } elseif ($title) { @('findtext', '@', $d.word, '--click') } else { @('findtext', '--screen', $d.word, '--click') }; if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
         'type'      { $a = @('type', '@', $d.text); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
         'keys'      { $a = @('keys', '@', $d.key); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
         'wait'      { Start-Sleep -Milliseconds ([int]$(if ($d.ms) { $d.ms } else { 500 })); $r = @{ ok = $true; out = 'waited' } }
@@ -467,7 +488,9 @@ switch ($cmd) {
       Say "  agent.ps1 status $($meta.id)   |   agent.ps1 logs $($meta.id)   |   agent.ps1 stop $($meta.id)"
       break
     }
-    Invoke-AgentWorker $meta.id | Out-Null
+    # A failed job must fail the caller too, so a script can tell the difference.
+    $code = Invoke-AgentWorker $meta.id
+    if ($code) { exit $code }
   }
   'sub' {
     $parsed = Get-Flags $rest @('model', 'max-steps')
@@ -475,7 +498,7 @@ switch ($cmd) {
     if ($tasks.Count -eq 0) { Fail 'Give one or more tasks: agent.ps1 sub "task a" "task b" --parallel' }
     $bg = $parsed.flags.ContainsKey('bg')
     $parallel = $parsed.flags.ContainsKey('parallel')
-    $ids = @()
+    $ids = @(); $failed = $false
     foreach ($t in $tasks) {
       $meta = New-Job $t 'subagent' '' $null
       if ($parsed.flags['model']) { $meta | Add-Member -NotePropertyName model -NotePropertyValue $parsed.flags['model'] -Force }
@@ -484,12 +507,17 @@ switch ($cmd) {
       Write-Meta $meta
       $ids += $meta.id
       if ($bg -or $parallel) { Start-Worker $meta.id }
-      else { Invoke-AgentWorker $meta.id | Out-Null }
+      else { $c = Invoke-AgentWorker $meta.id; if ($c) { $failed = $true } }
     }
     Say ("subagents: " + ($ids -join ', '))
     if ($parallel -and -not $bg) {
-      foreach ($id in $ids) { Wait-JobDone $id 1200 }
+      foreach ($id in $ids) {
+        $r = Wait-JobDone $id 1200
+        Say $r
+        if ($r -notmatch 'status=done') { $failed = $true }
+      }
     }
+    if ($failed) { exit 1 }
   }
   'list' {
     if (-not (Test-Path $script:JobsRoot)) { Say 'no jobs yet'; break }
@@ -518,6 +546,40 @@ switch ($cmd) {
     $id = $parsed.pos[0]; if (-not $id) { Fail 'Give a job id: agent.ps1 wait <id>' }
     $sec = if ($parsed.flags['timeout']) { [int]$parsed.flags['timeout'] } else { 300 }
     Wait-JobDone $id $sec
+  }
+  'models' {
+    # Every local model this PC can drive: the Ollama tags.
+    $list = Invoke-RestMethod -Method Get -Uri "$script:Ollama/api/tags" -TimeoutSec 10
+    foreach ($m in $list.models) { Say ("{0,-38} {1,6:N1} GB" -f $m.name, ($m.size / 1GB)) }
+    Say ("total: " + @($list.models).Count)
+  }
+  'check' {
+    # Drive Vidact with one model, or with every local model, and say pass or fail.
+    $parsed = Get-Flags $rest @('model', 'task', 'max-steps')
+    $task = $parsed.flags['task']
+    if (-not $task) { $task = 'Read the active window and say its title in one sentence.' }
+    $ms = if ($parsed.flags['max-steps']) { [int]$parsed.flags['max-steps'] } else { 5 }
+    if ($parsed.flags['model']) {
+      $models = @($parsed.flags['model'])
+    } else {
+      $list = Invoke-RestMethod -Method Get -Uri "$script:Ollama/api/tags" -TimeoutSec 10
+      $models = @($list.models | ForEach-Object { $_.name })
+    }
+    $pass = 0; $fail = 0
+    foreach ($m in $models) {
+      $meta = New-Job $task 'check' '' $null
+      $meta | Add-Member -NotePropertyName model -NotePropertyValue $m -Force
+      $meta | Add-Member -NotePropertyName maxSteps -NotePropertyValue $ms -Force
+      Write-Meta $meta
+      [void](Invoke-AgentWorker $meta.id)
+      $meta = Read-Meta $meta.id
+      $ok = ($meta.status -eq 'done' -and $meta.result)
+      if ($ok) { $pass++ } else { $fail++ }
+      $why = if ($ok) { $meta.result } else { $meta.error }
+      Say ("{0} {1} steps={2} {3}" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $m, $meta.steps, $why)
+    }
+    Say ("models: {0} pass: {1} fail: {2}" -f $models.Count, $pass, $fail)
+    if ($fail -gt 0) { exit 1 }
   }
   'stop' {
     $id = $rest[0]; if (-not $id) { Fail 'Give a job id: agent.ps1 stop <id>' }

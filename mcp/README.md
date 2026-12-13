@@ -18,7 +18,7 @@ It finds the toolkit at `../win/win.ps1` relative to itself. Override with:
 $env:VIDACT_PS1 = "C:\path\to\win.ps1"
 ```
 
-## Tools (36)
+## Tools (37)
 
 ### Eyes
 
@@ -56,7 +56,8 @@ $env:VIDACT_PS1 = "C:\path\to\win.ps1"
 | `hotkey` | `{ keys: ["ctrl","s"] }` |
 | `send_keys_to` | `{ title, keys }` |
 | `clipboard_get` | `{}` |
-| `clipboard_set` | `{ text }` |
+| `clipboard_set` | `{ text, holdMs? }` (saves the old clipboard first) |
+| `clipboard_restore` | `{ path? }` (puts back the last saved clipboard) |
 
 ### Verb-step jobs (`jobs.ps1`, deterministic)
 

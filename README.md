@@ -1,5 +1,7 @@
 # Vidact
 
+**Version 1.4.0** · [CHANGELOG.md](CHANGELOG.md)
+
 **Eyes and hands for any Windows app.** See what a window shows, read it, click
 it, type into it, and let background agents do long jobs without taking over
 your screen.
@@ -175,6 +177,57 @@ runs subagents at the same time. Jobs live in `%TEMP%\vidact-jobs\<jobid>\`. The
 MCP `job_run` / `job_status` / `job_log` / `job_wait` / `job_stop` tools wrap the
 same runner.
 
+## Local models in Kilo: native and fast
+
+Kilo Desktop has its own local model server (a bundled llama.cpp router). Vidact
+registers your GGUFs there directly — no Ollama in the path — and gives the
+router a preset that fits the card.
+
+The default Kilo launch has no context size, so llama.cpp uses the model's
+native 40 960 tokens. On an 8 GB laptop GPU the KV cache alone is ~6 GB, the
+model spills to CPU, and generation falls to ~12 tok/s. The preset fixes it:
+
+```ini
+version = 1
+[*]
+n-gpu-layers = 99
+flash-attn = on
+cache-type-k = q8_0
+cache-type-v = q8_0
+batch-size = 2048
+ubatch-size = 512
+parallel = 1
+temp = 0.2
+reasoning = off
+```
+
+Measured on an RTX 4070 Laptop (8 GB), same model, same prompt:
+
+| Model | Context | Before | After |
+|---|---|---|---|
+| Qwen3 4B | 16 384 | 12 tok/s | **61 tok/s** |
+| Qwen3 8B | 8 192 | — | **27 tok/s** (37/37 layers on GPU) |
+
+Apply it, and verify, with one command:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\kilo-tune.ps1 -Verify
+# restart Kilo too:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\kilo-tune.ps1 -RestartKilo -Verify
+```
+
+Rules the script enforces because they are not optional:
+
+- Write `models.ini` **without a BOM**; a BOM makes the router fail to parse it.
+- Put hardware keys in `[*]`; per-model hardware keys are not reliably inherited.
+- One model resident at a time on 8 GB. Free Ollama first: `ollama ps`,
+  `ollama stop <model>`.
+
+Register a GGUF natively by adding it to
+`%APPDATA%\Kilo Desktop\plugins\kilo.local-inference\models.json`; a hardlink to
+Ollama's blob costs no extra disk. Loading is on demand through
+`POST /models/load` on the router port.
+
 ## Requirements
 
 * Windows 10 or 11.
@@ -211,12 +264,15 @@ folder to your `PATH`, then the examples below work as written.
 | `win.ps1` | the verbs, the guard, the OCR and UI Automation helpers, session mode |
 | `WindowCtl.cs` | Win32 calls: list, focus, type, keys, click, capture, OCR capture |
 | `agent.ps1` | agents, subagents, background jobs, job control |
+| `kilo-tune.ps1` | tune Kilo's native local model server: preset, orphan cleanup, verify |
 | `jobs.ps1` | deterministic verb-step jobs: foreground/background, parallel subagents |
 | `app-demo.ps1` | the Explorer and Notepad demos |
-| `selftest.ps1` | 17 checks on real windows |
+| `selftest.ps1` | 19 checks on real windows |
 | `tests/*.ps1` | guard, keys, OCR, UI Automation, click and safety suites |
 | `elevate-setup.ps1`, `elevated-run.ps1` | optional admin helper |
-| `mcp-call.py`, `mcp-check.py` | call MCP servers (filesystem, browser) from a terminal |
+| `mcp-call.py` | call MCP servers (filesystem, browser) from a terminal |
+| `mcp/hands-mcp.js` | MCP server: 37 tools for seeing, acting and agents |
+| `docs/PROMPT.md` | the complete build specification of everything here |
 
 ## Tests
 
@@ -225,7 +281,7 @@ parallel run gives false failures.
 
 | Suite | Checks |
 |---|---|
-| `selftest.ps1` | 17 |
+| `selftest.ps1` | 19 |
 | `tests/guard-test.ps1` | 13 |
 | `tests/keys-test.ps1` | 11 |
 | `tests/ocr-test.ps1` | 10 |

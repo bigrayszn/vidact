@@ -20,20 +20,26 @@ function LogNow {
 Add-Type -AssemblyName System.Windows.Forms
 $startCursor = [System.Windows.Forms.Cursor]::Position
 
+# A name of its own: a window left by an older run must never be the target.
+$name = 'winctl-clicktest-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
 if (Test-Path $log) { Remove-Item -LiteralPath $log -Force }
-Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $app, '-Log', $log | Out-Null
+Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $app, '-Log', $log, '-Name', $name | Out-Null
 
-$found = (W wait 'winctl-clicktest' 20) -join ' '
+$found = (W wait $name 20) -join ' '
 if ($found -notmatch '0x') { throw 'test window did not open' }
 $hwnd = [regex]::Match($found, '0x[0-9A-Fa-f]+').Value
 $target = "hwnd:$hwnd"
 Write-Output "test window: $target"
 
-# The window is 420x320 at client 0,0. Button covers 30,30 to 230,110.
-$buttonX = 120
-$buttonY = 70
-$formX = 330
-$formY = 250
+# Points come from the live window, so they are right at any display scaling.
+. (Join-Path $here 'window-points.ps1')
+$size = Get-ClientSize $hwnd
+$button = Get-ControlCenter $hwnd 'PRESS ME'
+if (-not $button) { throw 'no PRESS ME button in the test window' }
+$buttonX = $button.X
+$buttonY = $button.Y
+$formX = $size.W - 40
+$formY = $size.H - 40
 
 $result = [ordered]@{}
 
@@ -65,7 +71,7 @@ Write-Output ('   log: ' + ($(if ($logLines.Count) { $logLines -join ' | ' } els
 Write-Output ''
 Write-Output '-- 4. cursor click on the form background'
 $before = (LogNow).Count
-W click $target $formX ($formY - 20) --cursor
+W click $target ($formX - 60) $formY --cursor
 Start-Sleep -Milliseconds 900
 $logLines = LogNow
 $result['cursor form'] = ($logLines.Count -gt $before)

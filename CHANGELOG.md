@@ -1,0 +1,86 @@
+# Changelog
+
+## 1.4.0 — 2026-12-13
+
+**Fast native local models, wired into every client by default.**
+
+### Added
+- `win/kilo-tune.ps1` — writes a tuned preset for Kilo Desktop's bundled
+  llama.cpp router, removes orphan routers, optionally restarts Kilo, and
+  verifies the model list through the router API. Writes BOM-free, puts hardware
+  keys in `[*]`, and gives each model a context that fits.
+- `docs/PROMPT.md` — the complete build specification: every request, decision,
+  tool, trap, measurement and command in one place.
+- Every distinct local GGUF is registered natively in Kilo (no Ollama routing):
+  `qwen3-abliterated-4b`, `qwen3-abliterated-8b`, `qwen3-8b`. All Ollama tags map
+  to one of these three weight files, hardlinked so they cost no extra disk.
+- Kilo's agent config now carries the `vidact` MCP server and the shared
+  instructions file, so local models use Vidact by default.
+- OpenCode's `hands` server points at the repo copy of the MCP server (single
+  source of truth), so `agent_task`, `agent_subagents` and the job tools are
+  actually exposed.
+
+### Fixed
+- Kilo local models ran at 12 tok/s. Cause: the child llama-server was started
+  with no `ctx-size`, so llama.cpp used the model's native 40 960 tokens; the KV
+  cache overflowed 8 GB and the model spilled to CPU. Tuned preset: **61 tok/s**
+  for the 4B at 16 k, **27 tok/s** for the 8B at 8 k with 37/37 layers on GPU.
+- A UTF-8 BOM in `models.ini` made the router fail with *failed to parse server
+  config file*. All writers now use `UTF8Encoding($false)`.
+- Hardware keys set only in a per-model section were not applied to the child
+  process. They now live in the global `[*]` section.
+- Stale Kilo routers (old API key, 401s) and idle Ollama runners held VRAM and
+  forced CPU inference. The tuner and the docs give the cleanup steps.
+
+### Changed
+- The MCP server is 37 tools, including the full agent group, and the stale
+  `AgentHands` copy was replaced.
+
+---
+
+## 1.3.0 — 2026-12-13
+
+**Background-safe input and deterministic jobs.**
+
+### Added
+- `--bg` on every action verb: input is delivered as window messages, so a
+  background agent never moves the cursor or steals focus.
+- `win/jobs.ps1`: deterministic verb-step jobs — an exact JSON program of
+  `win.ps1` verbs, run foreground or background, in parallel.
+- MCP job tools: `job_run`, `job_status`, `job_log`, `job_wait`, `job_stop`.
+- Job evidence in `%LOCALAPPDATA%\Vidact\jobs\<id>\`: `meta.json`, `log.txt`,
+  `result.json`, `exit.code`.
+
+### Fixed
+- Background worker quoting when a task contained quotes.
+- Agent loop validates required fields, blocks repeated actions and duplicate
+  typing, and refuses `done` without a verified readback.
+
+---
+
+## 1.1.0 — 2026-12-13
+
+**Admin windows and agents.**
+
+### Added
+- `agent.ps1` with `run`, `sub`, `list`, `status`, `logs`, `wait`, `stop`,
+  `models`, `check`.
+- Subagents, foreground and background modes, JSON-schema-constrained model
+  output, per-step decision logs.
+- `elevate-setup.ps1` / `elevated-run.ps1`: one-time admin grant, single elevated
+  actions, no hidden persistence.
+- MCP server `mcp/hands-mcp.js` exposing screen reading, input and agents.
+
+---
+
+## 1.0.0 — 2026-12-13
+
+**Eyes and hands for AI agents on Windows.**
+
+### Added
+- `win.ps1` verbs: `list`, `active`, `find`, `focus`, `type`, `keys`, `click`,
+  `rect`, `see`, `findtext`, `uia`, `uia-text`, `uia-click`, `clip-*`, `launch`,
+  `wait`, `close`, `minimize`, `maximize`, `restore`, `move`, `scroll`, `drag`.
+- `WindowCtl.cs`: Win32 window control, OCR capture, UI Automation.
+- Status words instead of booleans; the toolkit reports what it actually did.
+- `selftest.ps1` and the test suites.

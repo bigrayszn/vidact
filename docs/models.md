@@ -148,10 +148,27 @@ waits for a click.
 | 14B+ local | Good | Usually yes |
 | Routed / cloud | Good | Yes |
 
-Why 4B fails: it reorders flags (`win.ps1 --screen see`), drops `--click`, and
-after an error writes raw Win32 instead of retrying the documented verb. The
-no-flag verbs (`look`, `lookwin`, `findword`, `clickword`) exist to reduce that
-surface. The 4B still needs a hard stop.
+A small model still repeats one look, or stops with no answer. The runner now
+handles both: after two identical actions it tells the model to answer, and a
+job that runs out of steps with no answer is marked `failed`, not `done`.
+
+### All local models, measured
+
+`agent.ps1 check --max-steps 4` drives Vidact once with every installed Ollama
+model. Task: read the active window and say its title. Result on 2026-12-13:
+
+| Model | Result | Steps |
+| --- | --- | --- |
+| `qwen3-agent:8b` | pass | 1 |
+| `qwen3:8b` | pass | 2 |
+| `abliterated-4b-32k:latest` | pass | 1 |
+| `abliterated-4b:latest` | pass | 1 |
+| `huihui_ai/qwen3-abliterated:4b` | pass | 2 |
+| `abliterated-fast:latest` | pass | 1 |
+| `huihui_ai/qwen3-abliterated:8b` | pass | 1 |
+
+7 of 7 passed. Run `agent.ps1 models` to see what this PC has today, then
+`agent.ps1 check` again after you add a model.
 
 Why small models avoid MCP: this OpenCode build exposes MCP tools only through
 its Code Mode sandbox, so the model must emit valid JavaScript
@@ -350,3 +367,40 @@ nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader
 Kilo reports `Local inference could not start. Check the model files and try
 again.` when the start fails; the Error/Running switch in that settings page
 restarts it once memory is free.
+
+---
+
+## Measured on this PC (RTX 4070 Laptop, 8 GB)
+
+Same model, same prompt, only the preset changed:
+
+| Model | Context | Generation |
+|---|---|---|
+| Qwen3 4B, Kilo default (no preset) | 40 960 | 12.0 tok/s |
+| Qwen3 4B, tuned preset | 16 384 | **61.0 tok/s** |
+| Qwen3 8B, tuned preset | 8 192 | **27.6 tok/s** |
+
+The tuned child process showed exactly what the preset asked for:
+
+```
+--batch-size 2048 --ctx-size 16384 --cache-type-k q8_0 --cache-type-v q8_0
+--flash-attn on --n-gpu-layers 99 --parallel 1 --reasoning off --ubatch-size 512
+```
+
+and `37/37` layers on the GPU for the 8B.
+
+Apply or re-apply it at any time:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\kilo-tune.ps1 -Verify
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\kilo-tune.ps1 -RestartKilo -Verify
+```
+
+Three rules the script enforces:
+
+1. **No BOM in `models.ini`.** A BOM produces
+   `failed to parse server config file` and the router exits.
+2. **Hardware keys go in `[*]`.** Per-model hardware keys are not reliably
+   inherited by the spawned child.
+3. **One model resident.** On 8 GB, an 8B at 8 k or a 4B at 16 k fits; two do
+   not. Free Ollama first (`ollama ps`, `ollama stop <name>`).

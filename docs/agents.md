@@ -21,10 +21,12 @@ Each turn the agent:
    pixels. The runner validates the field each action needs (`title`, `word`,
    `text`, or `key`) and never executes a blank action.
 3. **Acts** through `win.ps1` (in the working window `@` when one is set).
-4. **Looks again** and repeats until it sets `done=true` with an `answer`
-   (verified) or hits `--max-steps`. Running out of steps, repeating the same
-   action, or retyping already-verified text fails the job honestly instead of
-   reporting a false `done`.
+4. **Answers or fails** — it sets `done=true` and puts the verified result in
+   the `answer` field. If it runs out of `--max-steps` with no answer, the job
+   is marked `failed`. A reply that is not valid JSON gets one short retry,
+   then the job fails. Broken output never counts as a result. Repeating the
+   same action, or retyping already-verified text, fails the job honestly
+   instead of reporting a false `done`.
 
 This is the same look → act → verify discipline a human uses, and it is why a
 small local model stays on the rails: it chooses *what* to do, the toolkit does
@@ -54,25 +56,36 @@ keep background tasks on text actions where you can.
 ## Commands
 
 ```powershell
+# local models this PC can drive
+.\win\agent.ps1 models
+
+# drive Vidact with every local model, one after the other, and print pass or fail
+.\win\agent.ps1 check --max-steps 4
+
+# drive it with one model only
+.\win\agent.ps1 check --model "huihui_ai/qwen3-abliterated:4b"
+
 # foreground: watch it work
 .\win\agent.ps1 run "open Notepad and type hello world"
 
 # background: hand it off, keep your focus
 .\win\agent.ps1 run "open Notepad and type hello world" --bg
-#   started 20261213-043046-2f3037 in background (pid 12345)
+#   started 202612130916097030ff in background (pid 12345)
 
-.\win\agent.ps1 status 20261213-043046-2f3037
-.\win\agent.ps1 logs   20261213-043046-2f3037 --tail 40
-.\win\agent.ps1 wait   20261213-043046-2f3037 --timeout 300
-.\win\agent.ps1 stop   20261213-043046-2f3037
+.\win\agent.ps1 status 202612130916097030ff
+.\win\agent.ps1 logs   202612130916097030ff --tail 40
+.\win\agent.ps1 wait   202612130916097030ff --timeout 300
+.\win\agent.ps1 stop   202612130916097030ff
 .\win\agent.ps1 list
 ```
 
 Options for `run` / `sub`:
 
 - `--bg` / `--fg` — background or foreground (default foreground).
-- `--model M` — Ollama model, e.g. `huihui_ai/qwen3-abliterated:8b`.
-- `--max-steps N` — hard cap on look→act turns (default 12).
+- `--model M` — any model from `agent.ps1 models`, e.g.
+  `huihui_ai/qwen3-abliterated:8b`.
+- `--max-steps N` — hard cap on look→act turns (default 12). No answer in
+  that many turns is a failure.
 - `--name X` — a label for the job.
 
 ## Subagents and parallel work

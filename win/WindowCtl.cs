@@ -74,6 +74,8 @@ namespace WindowCtl
         [DllImport("user32.dll")]
         private static extern bool GetWindowRect(IntPtr h, out RECT r);
         [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
@@ -108,8 +110,6 @@ namespace WindowCtl
         [DllImport("user32.dll")]
         private static extern IntPtr ChildWindowFromPoint(IntPtr h, POINT pt);
         [DllImport("user32.dll")]
-        private static extern bool GetClientRect(IntPtr h, out RECT r);
-        [DllImport("user32.dll")]
         private static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
         [DllImport("user32.dll")]
         private static extern bool SetCursorPos(int x, int y);
@@ -123,6 +123,10 @@ namespace WindowCtl
         private static extern bool ScreenToClient(IntPtr h, ref POINT p);
         [DllImport("user32.dll")]
         private static extern IntPtr WindowFromPoint(POINT p);
+        [DllImport("user32.dll")]
+        private static extern IntPtr ChildWindowFromPointEx(IntPtr h, POINT p, uint flags);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetParent(IntPtr h);
         [DllImport("user32.dll")]
         private static extern IntPtr GetAncestor(IntPtr h, uint flags);
         [DllImport("user32.dll")]
@@ -152,6 +156,10 @@ namespace WindowCtl
         private const uint WM_KEYUP = 0x0101;
         private const uint WM_CHAR = 0x0102;
         private const uint BM_CLICK = 0x00F5;
+
+        private const uint CWP_SKIPINVISIBLE = 0x0001;
+        private const uint CWP_SKIPDISABLED = 0x0002;
+        private const uint CWP_SKIPTRANSPARENT = 0x0004;
 
         private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
         private const uint MOUSEEVENTF_LEFTUP = 0x0004;
@@ -346,9 +354,55 @@ namespace WindowCtl
             p.X = clientX;
             p.Y = clientY;
             IntPtr child = ChildWindowFromPoint(h, p);
-            if (child == IntPtr.Zero) return h.ToInt64();
-            if (GetAncestor(child, GA_ROOT) != h) return 0;
+            if (child == IntPtr.Zero || GetAncestor(child, GA_ROOT) != h) return 0;
+            // Resolve through this window's own hierarchy (covered-safe) to the
+            // deepest non-transparent control, skipping STATIC labels the mouse
+            // would see through. WindowFromPoint would hit the covering window.
+            POINT screen = p;
+            if (ClientToScreen(h, ref screen)) return ClickTarget(child, screen).ToInt64();
             return child.ToInt64();
+        }
+
+        /// <summary>The window that should get the click: the deepest control under
+        /// the point, but never a label, which the mouse sees through.</summary>
+        private static IntPtr ClickTarget(IntPtr child, POINT screen)
+        {
+            IntPtr target = DeepestChild(child, screen);
+            for (int guard = 0; guard < 4; guard++)
+            {
+                string cls = ClassName(target.ToInt64()).ToUpperInvariant();
+                if (!cls.Contains("STATIC")) break;
+                IntPtr parent = GetParent(target);
+                if (parent == IntPtr.Zero) break;
+                target = parent;
+            }
+            return target;
+        }
+
+        /// <summary>The control under a screen point, as deep as child windows go.
+        /// A panel or group box can sit over the button; the button is the target.</summary>
+        private static IntPtr DeepestChild(IntPtr top, POINT screen)
+        {
+            IntPtr probe = top;
+            for (int guard = 0; guard < 8; guard++)
+            {
+                POINT q = screen;
+                if (!ScreenToClient(probe, ref q)) break;
+                IntPtr next = ChildWindowFromPointEx(probe, q,
+                    CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
+                if (next == IntPtr.Zero || next == probe) break;
+                probe = next;
+            }
+            return probe;
+        }
+
+        /// <summary>Window class, such as "Button" or "Edit", or "" when unknown.</summary>
+        public static string ClassName(long hwnd)
+        {
+            if (hwnd == 0) return "";
+            StringBuilder sb = new StringBuilder(256);
+            GetClassName(new IntPtr(hwnd), sb, sb.Capacity);
+            return sb.ToString();
         }
 
         public static bool Focus(long hwnd)
@@ -668,23 +722,32 @@ namespace WindowCtl
 
             if (moveCursor)
             {
+                // Let the window finish coming to the front. A click that lands
+                // during the switch only activates the window, and is lost.
+                System.Threading.Thread.Sleep(150);
                 SetCursorPos(screen.X, screen.Y);
-                System.Threading.Thread.Sleep(20);
+                System.Threading.Thread.Sleep(60);
+                // Hold the button for a moment. Explorer and other modern UIs drop
+                // a press and release that arrive in the same instant.
                 mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+                System.Threading.Thread.Sleep(80);
                 mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
                 return true;
             }
 
-            // Post to the child control at that point, not to the top-level window,
-            // or buttons never see the click.
+            // Post to the control under the point, not to the top-level window,
+            // or a button never sees the click.
             IntPtr child = WindowFromPoint(screen);
             if (child == IntPtr.Zero || GetAncestor(child, GA_ROOT) != h) child = h;
+            child = ClickTarget(child, screen);
 
             POINT local = new POINT();
             local.X = screen.X;
             local.Y = screen.Y;
             if (!ScreenToClient(child, ref local)) { child = h; local.X = clientX; local.Y = clientY; }
 
+            // The child gets the same pair of mouse messages a real click makes,
+            // with the point in its own client coordinates.
             IntPtr xy = new IntPtr((local.Y << 16) | (local.X & 0xFFFF));
             PostMessage(child, WM_LBUTTONDOWN, new IntPtr(1), xy);
             PostMessage(child, WM_LBUTTONUP, IntPtr.Zero, xy);
@@ -918,11 +981,28 @@ namespace WindowCtl
             return WindowAt(root.ToInt64(), client.X, client.Y);
         }
 
+        /// <summary>Post a click straight to one control. It works while another
+        /// window covers the app, where a real screen click would hit the cover.</summary>
+        public static bool ClickHwnd(long hwnd)
+        {
+            IntPtr h = new IntPtr(hwnd);
+            if (!IsWindow(h) || !IsWindowVisible(h)) return false;
+            RECT c;
+            if (!GetClientRect(h, out c)) return false;
+            int x = (c.Right - c.Left) / 2;
+            int y = (c.Bottom - c.Top) / 2;
+            IntPtr xy = new IntPtr((y << 16) | (x & 0xFFFF));
+            PostMessage(h, WM_LBUTTONDOWN, new IntPtr(1), xy);
+            PostMessage(h, WM_LBUTTONUP, IntPtr.Zero, xy);
+            return true;
+        }
+
         public static bool ClickScreen(int x, int y)
         {
             SetCursorPos(x, y);
             System.Threading.Thread.Sleep(15);
             mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+            System.Threading.Thread.Sleep(80);
             mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
             return true;
         }

@@ -33,8 +33,10 @@ public static extern bool SetProcessDPIAware();
 
 function Get-Windows {
     param([bool]$IncludeHidden = $false)
-    if ($IncludeHidden) { return [WindowCtl.Ctrl]::List($false) }
-    return [WindowCtl.Ctrl]::List($true)
+    $all = if ($IncludeHidden) { [WindowCtl.Ctrl]::List($false) } else { [WindowCtl.Ctrl]::List($true) }
+    # WinUI and UWP apps create a bridge window per fly-out. One Notepad document
+    # came back as 42 windows, so pid: looked ambiguous and was refused.
+    return @($all | Where-Object { $_.ClassName -notmatch 'PopupWindowSiteBridge' -and $_.Title -ne 'Pop-upHost' })
 }
 
 # Snapshot of visible hwnd -> title, used to prove that an action changed something.
@@ -225,7 +227,16 @@ function Get-UiaClickPoint {
 # Click a control no pattern can press. A hidden control appears on hover,
 # so hover the parent first, then read the box again.
 function Click-UiaElement {
-    param($Element)
+    param($Element, [long]$Hwnd)
+    # A control with its own window takes a posted click, and that still works
+    # while another window covers the app. A screen click would hit the cover.
+    try {
+        $nat = [long]$Element.Current.NativeWindowHandle
+        if ($nat -ne 0 -and [WindowCtl.Ctrl]::ClickHwnd($nat)) {
+            return "posted 0x$($nat.ToString('X'))"
+        }
+    }
+    catch { }
     $offscreen = $false
     try { $offscreen = $Element.Current.IsOffscreen } catch { }
     $pt = $null
@@ -241,6 +252,11 @@ function Click-UiaElement {
         $pt = Get-UiaClickPoint -Element $Element
     }
     if (-not $pt) { return '' }
+    # No control window: this is a drawn control, so the window must be in front.
+    if ($Hwnd -ne 0) {
+        [void][WindowCtl.Ctrl]::Focus($Hwnd)
+        Start-Sleep -Milliseconds 150
+    }
     if (-not [WindowCtl.Ctrl]::ClickScreen($pt[0], $pt[1])) { return '' }
     return "$($pt[0]),$($pt[1])"
 }
@@ -249,7 +265,7 @@ function Click-UiaElement {
 # Each pattern test is guarded: a pattern that this .NET does not know must not
 # stop the later ones.
 function Invoke-UiaElement {
-    param($Element)
+    param($Element, [long]$Hwnd)
     $pattern = $null
     try {
         if ($Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
@@ -269,8 +285,8 @@ function Invoke-UiaElement {
             return 'toggled'
         }
     } catch { }
-    $at = Click-UiaElement -Element $Element
-    if ($at) { return "clicked at=$at" }
+    $at = Click-UiaElement -Element $Element -Hwnd $Hwnd
+    if ($at) { return "clicked $at" }
     return ''
 }
 
@@ -579,6 +595,25 @@ function Get-WindowTextSafe {
     try { return (Get-UiaText -Hwnd $Hwnd) } catch { return '' }
 }
 
+# ------------------------------------------------------------------ clipboard
+# The clipboard belongs to the person at the keyboard. Every change saves the
+# old text first, so a command can never cost you what you had copied.
+function Get-ClipboardDir {
+    $d = Join-Path $env:TEMP 'Vidact\clipboard'
+    if (-not (Test-Path $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+    return $d
+}
+
+function Save-ClipboardText {
+    $old = Get-Clipboard -Raw -ErrorAction SilentlyContinue
+    if ($null -eq $old) { $old = '' }
+    $dir = Get-ClipboardDir
+    $file = Join-Path $dir ('clip-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.txt')
+    [System.IO.File]::WriteAllText($file, [string]$old, [System.Text.Encoding]::UTF8)
+    Set-Content -LiteralPath (Join-Path $dir 'last.txt') -Value $file -Encoding UTF8
+    return @{ Path = $file; Text = [string]$old }
+}
+
 # Typing, clicking and closing need one window that the command names by handle
 # or process. A title part is refused, and so is any selector that fits more
 # than one window: that is how a command lands on a window you did not mean.
@@ -780,7 +815,7 @@ function Invoke-Elevated {
 function Invoke-Verb {
     param([string[]]$ArgList)
 
-                if ($ArgList.Count -eq 0) { throw 'Give a verb: list, active, find, focus, type, keys, click, rect, move, state, close, shot, wait, see, ocr, findtext, run, uia, uia-text, uia-click, uia-set, elevate.' }
+                if ($ArgList.Count -eq 0) { throw 'Give a verb: list, active, find, focus, type, keys, click, rect, move, close, shot, wait, see, ocr, findtext, run, clip-get, clip-set, clip-restore, uia, uia-text, uia-click, uia-set, elevate.' }
 
     $verb = $ArgList[0].ToLowerInvariant()
     $rest = @()
@@ -834,7 +869,6 @@ function Invoke-Verb {
         }
         'type' {
             $w = Get-NamedTarget -Selector $rest[0] -Verb 'type' -Force $force
-            # 12 ms between keys: fast, and no dropped characters in Notepad and Explorer.
             # 12 ms between keys: fast, and no dropped characters in Notepad and Explorer.
             $delay = 12
             $parts = New-Object System.Collections.ArrayList
@@ -916,6 +950,9 @@ function Invoke-Verb {
 
             $before = Get-WindowKeys
             $textBefore = Get-WindowTextSafe -Hwnd $w.Hwnd
+            # Tab, Shift+Tab and F6 move the focus and change nothing else, so
+            # the focus is evidence too. Without this they read as effect=none.
+            $focusAtStart = [WindowCtl.Ctrl]::FocusedWindow($w.Hwnd)
             if ($bg) {
                 if (-not [WindowCtl.Ctrl]::PostCombo($w.Hwnd, $keys)) {
                     return "keys=failed $hex keys=$keys mode=bg reason=post_refused"
@@ -942,6 +979,10 @@ function Invoke-Verb {
                 }
                 $textAfter = Get-WindowTextSafe -Hwnd $w.Hwnd
                 if ($textAfter -ne $textBefore) { [void]$evidence.Add('text_changed=yes') }
+                $focusAfter = [WindowCtl.Ctrl]::FocusedWindow($w.Hwnd)
+                if ($focusAfter -ne 0 -and $focusAfter -ne $focusAtStart) {
+                    [void]$evidence.Add("focus_moved=0x$($focusAfter.ToString('X'))")
+                }
             }
             $modeBg = if ($bg) { ' mode=bg' } else { '' }
             if ($evidence.Count -gt 0) {
@@ -981,7 +1022,11 @@ function Invoke-Verb {
             if ($child -eq 0) {
                 return "click=outside 0x$($w.Hwnd.ToString('X')) at=$x,$y"
             }
-            return "click=posted 0x$($w.Hwnd.ToString('X')) at=$x,$y into=0x$($child.ToString('X'))"
+            $cls = [WindowCtl.Ctrl]::ClassName($child)
+            # where=control means a real control got the click. where=frame means
+            # there was no control under the point, so only the window got it.
+            $where = if ([long]$child -eq [long]$w.Hwnd) { 'frame' } else { 'control' }
+            return "click=posted 0x$($w.Hwnd.ToString('X')) at=$x,$y into=0x$($child.ToString('X')) class=$cls where=$where"
         }
         'rect' {
             $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
@@ -1019,8 +1064,21 @@ function Invoke-Verb {
             return "close=$status 0x$($w.Hwnd.ToString('X')) $($w.Title)"
         }
         'shot' {
-            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
-            $path = $rest[1]
+            # The path may be the second word or follow --file.
+            $path = $null
+            $parts = New-Object System.Collections.ArrayList
+            for ($i = 0; $i -lt $rest.Count; $i++) {
+                if ($rest[$i] -eq '--file') {
+                    if ($i + 1 -ge $rest.Count) { throw 'Give an image path after --file.' }
+                    $i++
+                    $path = $rest[$i]
+                    continue
+                }
+                [void]$parts.Add($rest[$i])
+            }
+            if (-not $path -and $parts.Count -ge 2) { $path = $parts[1] }
+            $w = Get-ActionTarget -Selector $parts[0] -First:$first -Force:$force
+            if (-not $path) { $path = Join-Path $env:TEMP ("vidact-shot-{0}.png" -f $w.Hwnd.ToString('X')) }
             if (-not [System.IO.Path]::IsPathRooted($path)) {
                 $path = Join-Path (Get-Location) $path
             }
@@ -1168,6 +1226,43 @@ function Invoke-Verb {
             }
             return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=ok cursor=$([WindowCtl.Ctrl]::CursorPosition())"
         }
+        'clip-get' {
+            $t = Get-Clipboard -Raw -ErrorAction SilentlyContinue
+            if ($null -eq $t) { $t = '' }
+            $flat = ([string]$t) -replace "`r?`n", ' / '
+            return "clip_text='$flat' chars=$($t.Length)"
+        }
+        'clip-set' {
+            # Save the old text before anything is replaced.
+            $parts = New-Object System.Collections.ArrayList
+            $hold = 0
+            for ($i = 0; $i -lt $rest.Count; $i++) {
+                if ($rest[$i] -eq '--hold') { $i++; $hold = [int]$rest[$i]; continue }
+                [void]$parts.Add($rest[$i])
+            }
+            $text = ($parts -join ' ')
+            if (-not $text) { throw 'Give the text for clip-set.' }
+            $backup = Save-ClipboardText
+            Set-Clipboard -Value $text
+            if ($hold -gt 0) {
+                # For a paste: give the app time to read it, then put the old text back.
+                Start-Sleep -Milliseconds $hold
+                Set-Clipboard -Value $backup.Text
+                return "clip=set chars=$($text.Length) restored=yes after=${hold}ms backup=$($backup.Path)"
+            }
+            return "clip=set chars=$($text.Length) restored=no (run: clip-restore) backup=$($backup.Path)"
+        }
+        'clip-restore' {
+            $file = if ($rest.Count -ge 1 -and $rest[0]) { [string]$rest[0] } else { '' }
+            if (-not $file) {
+                $last = Join-Path (Get-ClipboardDir) 'last.txt'
+                if (Test-Path $last) { $file = (Get-Content -LiteralPath $last -Raw).Trim() }
+            }
+            if (-not $file -or -not (Test-Path $file)) { throw 'No clipboard backup found. clip-set makes one.' }
+            $old = [System.IO.File]::ReadAllText($file)
+            Set-Clipboard -Value $old
+            return "clip=restored chars=$($old.Length) from=$file"
+        }
         'run' {
             $what = ($rest -join ' ')
             if (-not $what) { throw 'Give a program, file or web address to start.' }
@@ -1239,7 +1334,7 @@ function Invoke-Verb {
             $type = $hit.Current.ControlType.ProgrammaticName -replace 'ControlType\.', ''
 
             # No guessing clicks: a blind click can press the wrong control.
-            $how = Invoke-UiaElement -Element $hit
+            $how = Invoke-UiaElement -Element $hit -Hwnd $w.Hwnd
             if (-not $how) {
                 return "uia-click=failed name=$name type=$type (no pattern works and no safe place to click)"
             }
@@ -1290,7 +1385,7 @@ function Invoke-Verb {
             return (Invoke-Elevated -ArgList $rawRest)
         }
         default {
-            throw "Unknown verb '$verb'. Use: list, active, find, focus, type, keys, click, rect, move, state, close, shot, wait, see, ocr, findtext, run, uia, uia-text, uia-click, uia-set, elevate."
+            throw "Unknown verb '$verb'. Use: list, active, find, focus, type, keys, click, rect, move, close, shot, wait, see, ocr, findtext, run, clip-get, clip-set, clip-restore, uia, uia-text, uia-click, uia-set, elevate."
         }
     }
 }
@@ -1299,17 +1394,24 @@ $argv = @()
 foreach ($a in $Rest) { $argv += [string]$a }
 
 if ($argv.Count -gt 0 -and $argv[0] -eq '--batch') {
-    if ($argv.Count -lt 2) { throw 'Give a file path after --batch.' }
-    $file = $argv[1]
-    if ($file -eq '-') { throw 'Pipe input is not read by Windows PowerShell here. Write the commands to a file and pass its path.' }
-    $lines = [System.IO.File]::ReadAllLines($file)
+    # --batch with no file reads the verbs from the pipe, so no temp file is
+    # needed. "--batch -" also works, but PowerShell can eat the lone dash.
+    $file = if ($argv.Count -ge 2) { [string]$argv[1] } else { '' }
+    if (-not $file -or $file -eq '-') {
+        if ([Console]::IsInputRedirected) { $lines = @([Console]::In.ReadToEnd() -split "\r?\n") }
+        else { throw 'Give a file path after --batch, or pipe the verbs in.' }
+    }
+    else { $lines = [System.IO.File]::ReadAllLines($file) }
     $n = 0
     foreach ($line in $lines) {
         $t = $line.Trim()
         if ($t.Length -eq 0) { continue }
         if ($t.StartsWith('#')) { continue }
         $n++
-        Write-Output ("[" + $n + "] " + (Invoke-Verb -ArgList (Split-ArgLine -Line $t)))
+        # Keep one verb's lines on their own lines, not run together.
+        $out = Invoke-Verb -ArgList (Split-ArgLine -Line $t)
+        $body = if ($null -eq $out) { '' } else { ($out | ForEach-Object { [string]$_ }) -join "`n" }
+        Write-Output ("[" + $n + "] " + $body)
     }
     return
 }

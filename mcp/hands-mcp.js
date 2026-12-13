@@ -535,14 +535,47 @@ Json @{ hotkey='${keys.join("+")}' }`);
   },
 
   clipboard_set: {
-    description: "Put text on the clipboard.",
-    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    description: "Put text on the clipboard. The old text is saved first and can be put back with clipboard_restore.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string" },
+        holdMs: { type: "number", description: "Put the old text back after this many milliseconds (for a paste). Default 0: keep the new text." }
+      },
+      required: ["text"]
+    },
     async run(a) {
       const b64 = Buffer.from(String(a.text ?? ""), "utf8").toString("base64");
+      const hold = Math.max(0, Number(a.holdMs || 0));
       const r = await ps(`
 $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))
+$dir = Join-Path (Join-Path $env:TEMP 'Vidact') 'clipboard'
+if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+$old = Get-Clipboard -Raw -ErrorAction SilentlyContinue
+if ($null -eq $old) { $old = '' }
+$file = Join-Path $dir ('clip-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.txt')
+[IO.File]::WriteAllText($file, [string]$old, [Text.Encoding]::UTF8)
+Set-Content -LiteralPath (Join-Path $dir 'last.txt') -Value $file -Encoding UTF8
 Set-Clipboard -Value $text
-Json @{ ok=$true; length=$text.Length }`);
+if (${hold} -gt 0) { Start-Sleep -Milliseconds ${hold}; Set-Clipboard -Value $old }
+Json @{ ok=$true; length=$text.Length; backup=$file; restored=(${hold} -gt 0) }`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  clipboard_restore: {
+    description: "Put back the clipboard text that the last clipboard_set replaced. Optional path picks an older backup.",
+    inputSchema: { type: "object", properties: { path: { type: "string" } } },
+    async run(a) {
+      const b64 = Buffer.from(String(a.path || ""), "utf8").toString("base64");
+      const r = await ps(`
+$dir = Join-Path (Join-Path $env:TEMP 'Vidact') 'clipboard'
+$want = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))
+if (-not $want) { $last = Join-Path $dir 'last.txt'; if (Test-Path $last) { $want = (Get-Content -LiteralPath $last -Raw).Trim() } }
+if (-not $want -or -not (Test-Path $want)) { Json @{ ok=$false; error='no backup' }; return }
+$old = [IO.File]::ReadAllText($want)
+Set-Clipboard -Value $old
+Json @{ ok=$true; length=$old.Length; from=$want }`);
       return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
     }
   },

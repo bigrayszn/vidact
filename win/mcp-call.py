@@ -11,7 +11,12 @@ steps.json:  [{"tool": "browser_navigate", "arguments": {"url": "https://example
               {"tool": "browser_take_screenshot", "arguments": {"filename": "shot.png"}}]
 Add "server": "filesystem" in a step to use the other server.
 
-Prints the text each tool returns. Exit code 0 when every call succeeded.
+Check that a server starts and lists its tools, without calling one:
+    python mcp-call.py --check              (every server in the config)
+    python mcp-call.py --check filesystem
+
+Prints the text each tool returns, or PASS/FAIL for a check.
+Exit code 0 when every call or check succeeded.
 """
 import json
 import os
@@ -50,20 +55,23 @@ class Session:
                 return msg
         return None
 
-    def initialize(self):
+    def request(self, method, params=None):
         self.next_id += 1
-        self.send({"jsonrpc": "2.0", "id": self.next_id, "method": "initialize",
-                   "params": {"protocolVersion": "2024-11-05", "capabilities": {},
-                              "clientInfo": {"name": "mcp-call", "version": "1"}}})
-        reply = self.wait_id(self.next_id)
+        msg = {"jsonrpc": "2.0", "id": self.next_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.send(msg)
+        return self.wait_id(self.next_id)
+
+    def initialize(self):
+        reply = self.request("initialize", {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "mcp-call", "version": "1"}})
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
         return reply is not None and "result" in reply
 
     def call(self, tool, args):
-        self.next_id += 1
-        self.send({"jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
-                   "params": {"name": tool, "arguments": args}})
-        return self.wait_id(self.next_id)
+        return self.request("tools/call", {"name": tool, "arguments": args})
 
     def close(self):
         try:
@@ -73,6 +81,9 @@ class Session:
 
 
 def load_servers():
+    if not os.path.exists(CONFIG):
+        print("FAIL no server config at %s" % CONFIG)
+        return None
     with open(CONFIG, encoding="utf-8") as f:
         cfg = json.load(f)
     out = {}
@@ -101,11 +112,47 @@ def print_result(reply, tool):
     return True
 
 
+def check(servers, names):
+    """Start each server, shake hands, and ask for its tool list."""
+    bad = 0
+    for name in names:
+        if name not in servers:
+            print("FAIL unknown server %s (have: %s)" % (name, ", ".join(servers)))
+            bad += 1
+            continue
+        s = Session(servers[name])
+        try:
+            if not s.initialize():
+                print("FAIL %s did not start" % name)
+                bad += 1
+                continue
+            reply = s.request("tools/list")
+            if not reply or "result" not in reply:
+                print("FAIL %s did not list its tools" % name)
+                bad += 1
+                continue
+            tools = reply["result"].get("tools", [])
+            if not tools:
+                print("FAIL %s lists no tools" % name)
+                bad += 1
+                continue
+            print("PASS %s tools=%d" % (name, len(tools)))
+        finally:
+            s.close()
+    return 0 if bad == 0 else 1
+
+
 def main(argv):
     servers = load_servers()
+    if servers is None:
+        return 2
+
+    if argv and argv[0] == "--check":
+        return check(servers, argv[1:] or list(servers))
 
     if argv and argv[0] == "--script":
-        steps = json.load(open(argv[1], encoding="utf-8"))
+        with open(argv[1], encoding="utf-8") as f:
+            steps = json.load(f)
         ok = True
         sessions = {}
         for step in steps:

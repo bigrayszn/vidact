@@ -3,13 +3,12 @@
 # It never types into your own windows: every GUI test starts a small window
 # of its own (with a unique title) and the script closes them all at the end.
 
-param([switch]$SkipBrowser)   # accepted for compatibility; nothing browser-based here
-
 $ErrorActionPreference = 'Continue'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $win = Join-Path $here 'win.ps1'
+# Client points from the live window, so they are right at any display scaling.
+. (Join-Path $here 'tests\window-points.ps1')
 $log = New-Object System.Collections.ArrayList
-$failure = 0
 $started = New-Object System.Collections.ArrayList
 
 function W {
@@ -76,35 +75,17 @@ function Check {
     Write-Host ""
     Write-Host "--- $Name"
     $ok = $false
-    try {
-        $out = & $Test
-        if ($out) { $ok = [bool]$out }
-    } catch {
-        Write-Host ("    error: " + $_.Exception.Message)
-    }
-    if ($ok) {
-        Write-Host "    PASS"
-        [void]$log.Add("PASS  $Name")
-    } else {
-        Write-Host "    FAIL"
-        [void]$log.Add("FAIL  $Name")
-        $script:failure++
-    }
+    try { $ok = [bool](& $Test) } catch { Write-Host ("    error: " + $_.Exception.Message) }
+    if ($ok) { Write-Host '    PASS'; [void]$log.Add("PASS  $Name") }
+    else { Write-Host '    FAIL'; [void]$log.Add("FAIL  $Name") }
 }
 
 Write-Host "== Vidact selftest $(Get-Date -Format 'HH:mm:ss')"
 
-Check 'compiled window library builds and loads' {
-    $out = (W list) -join "`n"
-    $dll = Join-Path $here 'WindowCtl.dll'
-    Write-Host ("    " + (($out -split "`n")[-1]))
-    (Test-Path $dll) -and ($out -match 'count=')
-}
-
-Check 'window list works' {
+Check 'window library loads and lists windows' {
     $out = (W list) -join "`n"
     Write-Host ("    " + (($out -split "`n")[-1]))
-    $out -match 'count=[1-9]'
+    (Test-Path (Join-Path $here 'WindowCtl.dll')) -and ($out -match 'count=[1-9]')
 }
 
 Check 'active window read works' {
@@ -140,6 +121,63 @@ Check 'window screenshot is written' {
     Write-Host ("    shot: " + $out.Split("`n")[-1])
     Write-Host ("    file bytes: " + $size)
     ($out -match 'shot=ok') -and ($size -gt 1000)
+}
+
+Check 'move and resize place the window' {
+    $hwnd = Start-TestApp -Name (New-Title 'wh-move')
+    if (-not $hwnd) { return $false }
+    $before = (W rect "hwnd:$hwnd") -join ' '
+    [void](W move "hwnd:$hwnd" 140 140 620 420)
+    Start-Sleep -Milliseconds 700
+    $after = (W rect "hwnd:$hwnd") -join ' '
+    Write-Host "    before: $before"
+    Write-Host "    after:  $after"
+    $m = [regex]::Match($after, 'rect=(-?\d+),(-?\d+) (\d+)x(\d+)')
+    if (-not $m.Success) { return $false }
+    ([Math]::Abs([int]$m.Groups[1].Value - 140) -le 2) -and
+        ([Math]::Abs([int]$m.Groups[2].Value - 140) -le 2) -and
+        ([Math]::Abs([int]$m.Groups[3].Value - 620) -le 4) -and
+        ([Math]::Abs([int]$m.Groups[4].Value - 420) -le 4)
+}
+
+Check 'click (window message) presses a button' {
+    $applog = Join-Path $env:TEMP ('winctl-selftest-click-' + [guid]::NewGuid().ToString('N') + '.log')
+    $hwnd = Start-TestApp -Name (New-Title 'wh-clickmsg') -Log $applog
+    if (-not $hwnd) { return $false }
+    Start-Sleep -Milliseconds 700
+    $pt = Get-ControlCenter $hwnd 'PRESS ME'
+    if (-not $pt) { return $false }
+    $out = (W click "hwnd:$hwnd" $pt.X $pt.Y) -join ' '
+    Start-Sleep -Milliseconds 800
+    $seen = if (Test-Path $applog) { (Get-Content -LiteralPath $applog -Raw) } else { '' }
+    Remove-Item -LiteralPath $applog -Force -ErrorAction SilentlyContinue
+    Write-Host "    $out"
+    Write-Host ('    app log: ' + $seen.Trim())
+    ($out -match 'where=control') -and ($seen -match 'button')
+}
+
+Check 'click --cursor presses a button' {
+    Add-Type -AssemblyName System.Windows.Forms
+    $applog = Join-Path $env:TEMP ('winctl-selftest-cursor-' + [guid]::NewGuid().ToString('N') + '.log')
+    $hwnd = Start-TestApp -Name (New-Title 'wh-clickcursor') -Log $applog
+    if (-not $hwnd) { return $false }
+    Start-Sleep -Milliseconds 700
+    $pt = Get-ControlCenter $hwnd 'PRESS ME'
+    if (-not $pt) { return $false }
+    $start = [System.Windows.Forms.Cursor]::Position
+    $out = ''
+    try {
+        $out = (W click "hwnd:$hwnd" $pt.X $pt.Y --cursor) -join ' '
+        Start-Sleep -Milliseconds 800
+    }
+    finally {
+        [System.Windows.Forms.Cursor]::Position = $start
+    }
+    $seen = if (Test-Path $applog) { (Get-Content -LiteralPath $applog -Raw) } else { '' }
+    Remove-Item -LiteralPath $applog -Force -ErrorAction SilentlyContinue
+    Write-Host "    $out"
+    Write-Host ('    app log: ' + $seen.Trim())
+    ($out -match 'click=ok') -and ($seen -match 'button')
 }
 
 Check 'eyes: OCR reads text from a window' {
@@ -180,15 +218,8 @@ Check 'eyes+hands: findtext --click presses a button by its label' {
     $logged = if (Test-Path $applog) { (Get-Content -LiteralPath $applog -Raw) } else { '' }
     Write-Host ("    " + $out.Split("`n")[-1])
     Write-Host ("    app log: " + ($logged.Trim()))
-    ($out -match 'click=ok') -and ($logged -match 'button')
-}
-
-Check 'eyes: findtext locates text' {
-    $hwnd = Start-TestApp -Name (New-Title 'wh-find')
-    if (-not $hwnd) { return $false }
-    $out = (W findtext "hwnd:$hwnd" 'PRESS ME') -join "`n"
-    Write-Host ('    ' + $out.Split("`n")[-1])
-    ($out -match "found='") -and ($out -match 'at=[0-9]+,[0-9]+')
+    ($out -match "found='") -and ($out -match 'at=[0-9]+,[0-9]+') -and
+        ($out -match 'click=ok') -and ($logged -match 'button')
 }
 
 Check 'uia lists named controls' {
@@ -197,6 +228,22 @@ Check 'uia lists named controls' {
     $out = (W uia "hwnd:$hwnd") -join "`n"
     Write-Host ('    ' + (($out -split "`n" | Select-Object -First 1) -join ''))
     $out -match 'PRESS ME'
+}
+
+Check 'MCP bridge starts a server and lists its tools' {
+    $script = Join-Path $here 'mcp-call.py'
+    $cfg = Join-Path $env:USERPROFILE '.agents\mcp.json'
+    if (-not (Test-Path $script)) { Write-Host '    SKIP no mcp-call.py'; return $true }
+    $py = $null
+    foreach ($c in @('py', 'python')) {
+        if (Get-Command $c -ErrorAction SilentlyContinue) { $py = $c; break }
+    }
+    if (-not $py) { Write-Host '    SKIP no python on this PC'; return $true }
+    if (-not (Test-Path $cfg)) { Write-Host "    SKIP no server config at $cfg"; return $true }
+    $out = if ($py -eq 'py') { (py -3 $script --check filesystem 2>&1) -join "`n" }
+           else { (python $script --check filesystem 2>&1) -join "`n" }
+    Write-Host (($out -split "`n") -join ' / ')
+    $out -match 'PASS '
 }
 
 Check 'safety: type refuses a bare window title' {
@@ -332,17 +379,17 @@ if (-not $elevTask) {
     } else {
         Write-Host '    FAIL'
         [void]$log.Add('FAIL  admin helper runs at high integrity')
-        $script:failure++
     }
 }
 
 Write-Host ""
 Write-Host "== summary"
 $log | ForEach-Object { Write-Host "  $_" }
-Write-Host ("  checks: {0}  failures: {1}" -f $log.Count, $failure)
+$failed = @($log | Where-Object { $_ -like 'FAIL*' }).Count
+Write-Host ("  checks: {0}  failures: {1}" -f $log.Count, $failed)
 
 foreach ($p in $started) {
     if ($p -and -not $p.HasExited) { try { $p.Kill() } catch { } }
 }
 
-if ($failure -eq 0) { Write-Host "  RESULT: all checks passed"; exit 0 } else { Write-Host "  RESULT: some checks failed"; exit 1 }
+if ($failed -eq 0) { Write-Host "  RESULT: all checks passed"; exit 0 } else { Write-Host "  RESULT: some checks failed"; exit 1 }
