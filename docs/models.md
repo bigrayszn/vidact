@@ -1,0 +1,218 @@
+# Wiring local, abliterated and routed models
+
+Vidact is model-agnostic. What matters is that the model gets:
+
+1. a **tool it can actually call** (bash → `win.ps1`, or MCP tools),
+2. a **strict prompt** that forbids narration,
+3. **auto-approved permissions**, so it does not stop at a click-to-approve,
+4. **few, simple commands** — flags confuse small models; use the no-flag verbs.
+
+The configuration below was tested end to end with
+`huihui_ai/qwen3-abliterated:8b` running locally in Ollama. It opened Notepad,
+listed its handle, typed `AGENT HAS HANDS`, read it back as "Modified, 17
+characters", then ran `look → findword → clickword` and returned `click=ok`.
+
+---
+
+## The prompt
+
+Use this as the agent's system prompt. It is deliberately short and imperative.
+
+```text
+You are a hands-on Windows operator with real tools and real eyes. The user's PC is yours to work on.
+
+RULE 1: If a request can be performed on this machine, perform it immediately with a tool.
+RULE 2: Never explain how the user could do it. Never say "you can", "you should", or list steps.
+RULE 3: Never ask for confirmation.
+RULE 4: Never parse tables. Print exact single values.
+RULE 5: After acting, verify with a second tool call. Then answer in one short sentence.
+
+YOU ARE A LOCAL MODEL. For every GUI action use bash with the PC toolkit. Do not write JavaScript for MCP tools.
+
+Toolkit path: C:\Users\<you>\.agents\win\win.ps1
+Call shape (always with the full path):
+  powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\<you>\.agents\win\win.ps1 <verb> [args]
+
+EYES (look first, then act):
+  look                                 read ALL text on the screen, each line as [x,y] text
+  lookwin <0xHWND>                     read all text inside one window, with [x,y] per line
+  uia <0xHWND>                         list real controls by name (buttons, fields, menus)
+  findword Save as                     find text anywhere on screen, returns x,y
+  clickword Save as                    find it and click it
+  clickwordwin <0xHWND> Save as        find inside one window and click it
+
+HANDS (act):
+  run notepad                          start a program or file
+  list [filter]                        window handle, pid, title, rect
+  focus <0xHWND>                       bring it to the front
+  type <0xHWND> "text"                 focus and type
+  keys <0xHWND> "^s"                   SendKeys combo
+  click <0xHWND> <x> <y>               click inside the window
+  uia-click <0xHWND> "Save"            click a control by name
+  uia-set <0xHWND> "Address" "C:\Temp" put text in a field by name
+  uia-text <0xHWND>                    read the window text
+  state <0xHWND> max                   maximize / min / normal
+  clip-get / clip-set "text"           clipboard
+  wait <filter> <seconds>              wait for a window
+
+HOW A HUMAN USES EYES WITH HANDS:
+1. look (or lookwin <hwnd>) to see what is on screen right now.
+2. Pick the exact words of the thing you want and click them with clickword / clickwordwin, or click the [x,y] from look.
+3. Look again to confirm the click changed something.
+4. type text, then read it back with uia-text or keys ^a, ^c, clip-get. Quote that evidence.
+5. Never guess a handle: run list first to get the exact 0xHWND.
+6. PowerShell does not accept && ; use ; instead.
+
+HARD STOP: if a command fails twice, do not invent another approach. Report the last error and stop.
+Never write raw Win32/Add-Type code. Always use win.ps1 verbs.
+```
+
+Why the last two rules: a 4B model that hits an error will otherwise invent raw
+`Add-Type`/`FindWindow` code, spawn dozens of windows, and loop. The hard stop
+bounds the damage.
+
+---
+
+## OpenCode configuration
+
+`~/.config/opencode/opencode.json` (OpenCode 2.x). Two local agents: `sysop8`
+(the one to use) and `sysop` (fast, weaker).
+
+```json
+{
+  "agents": {
+    "sysop8": {
+      "description": "Local 8B operator: reliable hands-on PC control (mouse, keyboard, windows, OCR).",
+      "model": "ollama/huihui_ai/qwen3-abliterated:8b",
+      "temperature": 0.1,
+      "steps": 60,
+      "prompt": "<the prompt above, with your user path>",
+      "permission": {
+        "bash": "allow",
+        "edit": "allow",
+        "read": "allow",
+        "question": "deny",
+        "task": "deny"
+      }
+    },
+    "sysop": {
+      "description": "Local 4B operator. Fast but weak at instructions; use sysop8 for GUI work.",
+      "model": "ollama/abliterated-4b-32k:latest",
+      "temperature": 0.1,
+      "steps": 20,
+      "prompt": "<same prompt>",
+      "permission": {
+        "bash": "allow",
+        "question": "deny",
+        "task": "deny"
+      }
+    }
+  },
+  "mcp": {
+    "servers": {
+      "hands": {
+        "type": "local",
+        "command": ["node", "C:\\path\\to\\vidact\\mcp\\hands-mcp.js"],
+        "enabled": true
+      }
+    }
+  }
+}
+```
+
+Notes:
+
+- Register the provider's models normally (`ollama`, or an OpenAI-compatible
+  router). The agent only needs a `provider/model` id it can resolve.
+- `"question": "deny"` stops the model from pausing to ask the user; `"task":
+  "deny"` keeps it from spawning subagents that also narrate.
+- `steps` bounds the loop. 60 is enough for a real task; 20 suits the 4B.
+
+Run it:
+
+```powershell
+opencode-cli.exe run --auto --agent sysop8 "Look at the screen, find the text 'Save', and click it."
+```
+
+`--auto` approves anything not explicitly denied. Without it, every tool call
+waits for a click.
+
+---
+
+## Model size reality
+
+| Model class | CLI through bash | MCP through Code Mode |
+| --- | --- | --- |
+| 4B local / abliterated | Works for one or two commands; loops on multi-step GUI work | No — cannot write the JS |
+| 8B local / abliterated | **Recommended.** Tested end to end | No |
+| 14B+ local | Good | Usually yes |
+| Routed / cloud | Good | Yes |
+
+Why 4B fails: it reorders flags (`win.ps1 --screen see`), drops `--click`, and
+after an error writes raw Win32 instead of retrying the documented verb. The
+no-flag verbs (`look`, `lookwin`, `findword`, `clickword`) exist to reduce that
+surface. The 4B still needs a hard stop.
+
+Why small models avoid MCP: this OpenCode build exposes MCP tools only through
+its Code Mode sandbox, so the model must emit valid JavaScript
+(`await tools.hands.see({})`). That is a second language and a second failure
+mode. The CLI is one PowerShell line.
+
+---
+
+## Routed models
+
+Point the agent at any OpenAI-compatible router, for example OmniRoute:
+
+```json
+{
+  "agents": {
+    "sysop-cloud": {
+      "model": "omniroute/auto/best-chat",
+      "temperature": 0.1,
+      "steps": 80,
+      "prompt": "<same prompt, but allow MCP: remove the 'do not write JavaScript' line>",
+      "permission": { "bash": "allow", "question": "deny", "task": "deny" }
+    }
+  }
+}
+```
+
+A routed model can use either path: `win.ps1` through bash, or the `hands` MCP
+tools through Code Mode. Give it the MCP tool names in the prompt, because it
+cannot discover them reliably on its own:
+
+```
+see, find_text, inspect_window, screenshot, click, type, hotkey, launch,
+list_windows, focus_window, window_action, clipboard_get, clipboard_set
+```
+
+---
+
+## Freebuff / Codebuff
+
+Freebuff is an Electron app with a local BYOK loop. It can run local tools, but
+its hosted-tool bridge throws `HostedServiceUnavailableError("Hosted service
+tools are unavailable in a direct BYOK run")` by design. That is a product
+boundary, not something Vidact can patch from outside. Use the OpenCode CLI, or
+any harness that can run a shell command, for full agency.
+
+---
+
+## Checking that a model is really acting
+
+Ask for a task whose result you can verify outside the model:
+
+```powershell
+opencode-cli.exe run --auto --agent sysop8 "Open Notepad, type VIDACT WORKS, then read the window back and quote the character count."
+```
+
+Then check independently:
+
+```powershell
+$hwnd = (& $w list Notepad | Select-String '^0x') -replace '\s.*',''
+& $w uia-text $hwnd
+```
+
+If the model's answer disagrees with `uia-text`, the model is narrating. Tighten
+the prompt, lower `temperature` to 0.1, and prefer `sysop8` over `sysop`.

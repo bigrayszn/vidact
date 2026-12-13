@@ -1,0 +1,645 @@
+#!/usr/bin/env node
+/*
+ * hands-mcp: a local MCP server that gives an agent hands on this Windows PC.
+ * Mouse, keyboard, windows, clipboard, screenshots, app control.
+ * No dependencies. Speaks MCP over stdio (newline-delimited JSON-RPC 2.0).
+ */
+
+const { spawn } = require("child_process");
+const path = require("path");
+
+// The PC toolkit holds the proven OCR and UI Automation code. The eyes tools
+// below call it so local models (win.ps1 via bash) and routed/cloud models
+// (these MCP tools via Code Mode) literally see the same pixels.
+// Override with VIDACT_PS1 if you installed it somewhere else.
+const WINPS1 = process.env.VIDACT_PS1 || path.resolve(__dirname, "..", "win", "win.ps1");
+
+// ---------------------------------------------------------------- powershell
+const CSharp = String.raw`
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class H {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, int d, UIntPtr e);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+  [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr h);
+  [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint f, UIntPtr e);
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  public struct POINT { public int X; public int Y; }
+  public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+}
+`;
+
+const prelude = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+try { Add-Type -AssemblyName Microsoft.VisualBasic } catch {}
+Add-Type -TypeDefinition @'
+${CSharp}
+'@
+[H]::SetProcessDPIAware() | Out-Null
+function WinList {
+  $out = New-Object System.Collections.ArrayList
+  $cb = [H+EnumProc]{
+    param($h, $l)
+    if ([H]::IsWindowVisible($h)) {
+      $len = [H]::GetWindowTextLength($h)
+      if ($len -gt 0) {
+        $sb = New-Object System.Text.StringBuilder ($len + 2)
+        [void][H]::GetWindowText($h, $sb, $sb.Capacity)
+        $r = New-Object H+RECT
+        [void][H]::GetWindowRect($h, [ref]$r)
+        $pid2 = 0
+        [void][H]::GetWindowThreadProcessId($h, [ref]$pid2)
+        [void]$out.Add([pscustomobject]@{
+          hwnd = [int64]$h; pid = $pid2; title = $sb.ToString()
+          x = $r.Left; y = $r.Top; w = ($r.Right - $r.Left); h = ($r.Bottom - $r.Top)
+        })
+      }
+    }
+    return $true
+  }
+  [void][H]::EnumWindows($cb, [IntPtr]::Zero)
+  return $out
+}
+function FindWin($needle) {
+  $all = WinList
+  $hit = $all | Where-Object { $_.title -like "*$needle*" } | Sort-Object { $_.w * $_.h } -Descending | Select-Object -First 1
+  return $hit
+}
+function Vk($name) {
+  $n = $name.ToLower()
+  $map = @{ ctrl=0x11; control=0x11; alt=0x12; shift=0x10; win=0x5B; windows=0x5B; enter=0x0D; return=0x0D;
+    tab=0x09; esc=0x1B; escape=0x1B; space=0x20; backspace=0x08; delete=0x2E; del=0x2E; insert=0x2D;
+    home=0x24; end=0x23; pageup=0x21; pagedown=0x22; up=0x26; down=0x28; left=0x25; right=0x27;
+    printscreen=0x2C; capslock=0x14; apps=0x5D }
+  if ($map.ContainsKey($n)) { return [byte]$map[$n] }
+  if ($n.Length -eq 1) { return [byte][char]([char]::ToUpper($n[0])) }
+  if ($n -match '^f([1-9]|1[0-2])$') { return [byte](0x6F + [int]$Matches[1]) }
+  throw "unknown key: $name"
+}
+function Json($o) { $o | ConvertTo-Json -Compress -Depth 6 }
+`;
+
+function ps(script, timeoutMs = 30000) {
+  return new Promise((resolve) => {
+    const child = spawn("powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
+      { windowsHide: true });
+    let out = "", err = "", done = false;
+    const timer = setTimeout(() => {
+      if (!done) { try { child.kill(); } catch {} resolve({ ok: false, error: "timeout after " + timeoutMs + "ms" }); }
+    }, timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", d => out += d);
+    child.stderr.on("data", d => err += d);
+    child.on("error", e => { if (!done) { done = true; clearTimeout(timer); resolve({ ok: false, error: String(e && e.message || e) }); } });
+    child.on("close", (code) => {
+      if (done) return;
+      done = true; clearTimeout(timer);
+      const text = out.trim();
+      const jsonLine = text.split(/\r?\n/).filter(Boolean).pop() || "";
+      let parsed = null;
+      try { parsed = JSON.parse(jsonLine); } catch {}
+      if (parsed) resolve({ ok: true, value: parsed });
+      else if (code !== 0) resolve({ ok: false, error: (err || text || "exit " + code).slice(-1500) });
+      else resolve({ ok: true, value: { output: text.slice(-4000) } });
+    });
+    child.stdin.write(prelude + "\n" + script + "\n");
+    child.stdin.end();
+  });
+}
+
+const txt = (s) => ({ type: "text", text: s });
+const fail = (s) => ({ content: [txt(String(s))], isError: true });
+
+// ---------------------------------------------------------------------- tools
+const tools = {
+  screen_size: {
+    description: "Get the screen resolution and virtual desktop bounds. Call this before clicking coordinates.",
+    inputSchema: { type: "object", properties: {} },
+    async run() {
+      const r = await ps(`
+$s = [System.Windows.Forms.SystemInformation]::VirtualScreen
+Json @{ width=[H]::GetSystemMetrics(0); height=[H]::GetSystemMetrics(1); virtual = @{ x=$s.X; y=$s.Y; w=$s.Width; h=$s.Height } }
+`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  screenshot: {
+    description: "Capture the screen to a PNG file and return it as an image. Use it to see what is on screen before clicking anything.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        region: { type: "string", description: "'full' (default) or 'x,y,w,h'" },
+        scale: { type: "number", description: "Downscale factor 0.1-1.0, default 1" }
+      }
+    },
+    async run(a) {
+      const region = String(a.region || "full").replace(/[^\dx,\- ]/g, "");
+      const scale = Math.min(1, Math.max(0.1, Number(a.scale) || 1));
+      const outPath = path.join(process.env.TEMP || "C:\\Windows\\Temp", "hands-shot-" + Date.now() + ".png").replace(/\\/g, "\\\\");
+      const r = await ps(`
+$b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$x=$b.X; $y=$b.Y; $w=$b.Width; $h=$b.Height
+$reg = '${region}'
+if ($reg -ne 'full') { $p = $reg -split ','; if ($p.Count -eq 4) { $x=[int]$p[0]; $y=[int]$p[1]; $w=[int]$p[2]; $h=[int]$p[3] } }
+$sc = ${scale}
+$bmp = New-Object System.Drawing.Bitmap ([int]($w*$sc)), ([int]($h*$sc))
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.InterpolationMode = 'HighQualityBicubic'
+$g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size ([int]($w*$sc)), ([int]($h*$sc))))
+$bmp.Save('${outPath}', [System.Drawing.Imaging.ImageFormat]::Png)
+$g.Dispose(); $bmp.Dispose()
+Json @{ path='${outPath}'.Replace('\\\\','\\'); width=[int]($w*$sc); height=[int]($h*$sc) }
+`, 30000);
+      if (!r.ok) return fail(r.error);
+      try {
+        const fs = require("fs");
+        const data = fs.readFileSync(r.value.path).toString("base64");
+        return {
+          content: [
+            txt(`Screenshot saved to ${r.value.path} (${r.value.width}x${r.value.height}).`),
+            { type: "image", data, mimeType: "image/png" }
+          ]
+        };
+      } catch (e) {
+        return { content: [txt("Screenshot saved to " + r.value.path)] };
+      }
+    }
+  },
+
+  see: {
+    description: "Look at the screen and read all visible text with clickable screen coordinates. Omit target for the whole desktop, or give a window title/hwnd to read just that window. Use this before clicking anything.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Optional window title or 0xHWND. Omit or 'screen' for the whole desktop." }
+      }
+    },
+    async run(a) {
+      const t = String(a.target || "").replace(/["']/g, "").trim();
+      const arg = (t === "" || t.toLowerCase() === "screen") ? "'--screen'" : "'" + t.replace(/'/g, "''") + "'";
+      const r = await ps(`
+try { $out = & '${WINPS1}' see ${arg} 2>&1; $err = $null } catch { $out = @(); $err = $_.Exception.Message }
+Json @{ output = ($out -join [char]10); error = $err }
+`, 60000);
+      if (!r.ok) return fail(r.error);
+      if (r.value.error) return fail(r.value.error);
+      return { content: [txt(r.value.output || "")] };
+    }
+  },
+
+  find_text: {
+    description: "Find text on the screen (or inside one window) and return its exact screen x,y. With click=true it clicks it. This is how you press a button or menu by its label.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string", description: "The words to find, e.g. 'Save as' or 'File'." },
+        click: { type: "boolean", description: "Click the match after finding it." },
+        target: { type: "string", description: "Window title or 0xHWND. Omit for the whole screen." }
+      },
+      required: ["text"]
+    },
+    async run(a) {
+      const needle = String(a.text || "").replace(/'/g, "''");
+      const t = String(a.target || "").replace(/["']/g, "").trim();
+      const sel = t === "" ? "'--screen'" : "'" + t.replace(/'/g, "''") + "'";
+      const clickArg = a.click ? " '--click'" : "";
+      const r = await ps(`
+$sel = ${sel}
+$needle = '${needle}'
+try { $out = & '${WINPS1}' findtext $sel $needle${clickArg} 2>&1; $err = $null } catch { $out = @(); $err = $_.Exception.Message }
+Json @{ output = ($out -join [char]10); error = $err }
+`, 60000);
+      if (!r.ok) return fail(r.error);
+      if (r.value.error) return fail(r.value.error);
+      return { content: [txt(r.value.output || "")] };
+    }
+  },
+
+  inspect_window: {
+    description: "List the named controls (buttons, fields, menus) inside a window using Windows UI Automation. Faster and exact compared with OCR; use it to find what to click.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Part of the window title or 0xHWND." }
+      },
+      required: ["title"]
+    },
+    async run(a) {
+      const t = String(a.title || "").replace(/'/g, "''");
+      const r = await ps(`
+try { $out = & '${WINPS1}' uia '${t}' 2>&1; $err = $null } catch { $out = @(); $err = $_.Exception.Message }
+Json @{ output = ($out -join [char]10); error = $err }
+`, 60000);
+      if (!r.ok) return fail(r.error);
+      if (r.value.error) return fail(r.value.error);
+      return { content: [txt(r.value.output || "")] };
+    }
+  },
+
+  list_windows: {
+    description: "List visible windows: title, process id and position. Use it to find a window before focusing it.",
+    inputSchema: { type: "object", properties: {} },
+    async run() {
+      const r = await ps(`WinList | Select-Object -First 200 | ForEach-Object { $_ } | ConvertTo-Json -Compress -Depth 4`);
+      if (!r.ok) return fail(r.error);
+      const v = r.value;
+      return { content: [txt(typeof v === "string" ? v : JSON.stringify(v))] };
+    }
+  },
+
+  focus_window: {
+    description: "Bring a window to the foreground by (part of) its title. Returns the window it matched.",
+    inputSchema: {
+      type: "object",
+      properties: { title: { type: "string", description: "Part of the window title, case-insensitive" } },
+      required: ["title"]
+    },
+    async run(a) {
+      const t = String(a.title || "").replace(/'/g, "''");
+      const r = await ps(`
+$w = FindWin '${t}'
+if (-not $w) { Json @{ found=$false; error='no window matching ${t.replace(/'/g, "")}' } } else {
+  [void][H]::ShowWindow([IntPtr]$w.hwnd, 9)
+  try { [Microsoft.VisualBasic.Interaction]::AppActivate($w.pid) } catch {}
+  [void][H]::SetForegroundWindow([IntPtr]$w.hwnd)
+  Start-Sleep -Milliseconds 250
+  Json @{ found=$true; title=$w.title; hwnd=$w.hwnd; pid=$w.pid }
+}
+`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  window_action: {
+    description: "Minimize, maximize, restore or close the window matching a title.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        action: { type: "string", enum: ["minimize", "maximize", "restore", "close"] }
+      },
+      required: ["title", "action"]
+    },
+    async run(a) {
+      const t = String(a.title || "").replace(/'/g, "''");
+      const map = { minimize: 6, maximize: 3, restore: 9, close: 0 };
+      const code = map[String(a.action || "restore")] ?? 9;
+      const r = await ps(`
+$w = FindWin '${t}'
+if (-not $w) { Json @{ found=$false } } else {
+  if (${code} -eq 0) { [void][H]::ShowWindow([IntPtr]$w.hwnd, 0) } else { [void][H]::ShowWindow([IntPtr]$w.hwnd, ${code}) }
+  Json @{ found=$true; title=$w.title; action='${a.action}' }
+}
+`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  move_mouse: {
+    description: "Move the mouse pointer to absolute screen coordinates.",
+    inputSchema: {
+      type: "object",
+      properties: { x: { type: "number" }, y: { type: "number" } },
+      required: ["x", "y"]
+    },
+    async run(a) {
+      const r = await ps(`[void][H]::SetCursorPos(${Math.round(a.x)}, ${Math.round(a.y)})
+$p = New-Object H+POINT; [void][H]::GetCursorPos([ref]$p); Json @{ x=$p.X; y=$p.Y }`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  click: {
+    description: "Click at screen coordinates. button: left (default), right or middle. clicks: number of clicks.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        x: { type: "number" },
+        y: { type: "number" },
+        button: { type: "string", enum: ["left", "right", "middle"] },
+        clicks: { type: "number" }
+      },
+      required: ["x", "y"]
+    },
+    async run(a) {
+      const b = String(a.button || "left");
+      const down = b === "right" ? 0x0008 : b === "middle" ? 0x0020 : 0x0002;
+      const up = b === "right" ? 0x0010 : b === "middle" ? 0x0040 : 0x0004;
+      const n = Math.max(1, Math.min(3, Number(a.clicks) || 1));
+      const r = await ps(`
+[void][H]::SetCursorPos(${Math.round(a.x)}, ${Math.round(a.y)})
+Start-Sleep -Milliseconds 60
+for ($i=0; $i -lt ${n}; $i++) {
+  [H]::mouse_event(${down},0,0,0,[UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 40
+  [H]::mouse_event(${up},0,0,0,[UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 90
+}
+Json @{ clicked=$true; x=${Math.round(a.x)}; y=${Math.round(a.y)}; button='${b}'; clicks=${n} }
+`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  double_click: {
+    description: "Double-click at screen coordinates.",
+    inputSchema: { type: "object", properties: { x: { type: "number" }, y: { type: "number" } }, required: ["x", "y"] },
+    async run(a) {
+      const r = await ps(`
+[void][H]::SetCursorPos(${Math.round(a.x)}, ${Math.round(a.y)})
+Start-Sleep -Milliseconds 60
+for ($i=0; $i -lt 2; $i++) {
+  [H]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 30
+  [H]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 60
+}
+Json @{ double_clicked=$true; x=${Math.round(a.x)}; y=${Math.round(a.y)} }`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  drag: {
+    description: "Drag from one screen point to another with the left button held.",
+    inputSchema: {
+      type: "object",
+      properties: { x1: { type: "number" }, y1: { type: "number" }, x2: { type: "number" }, y2: { type: "number" } },
+      required: ["x1", "y1", "x2", "y2"]
+    },
+    async run(a) {
+      const r = await ps(`
+[void][H]::SetCursorPos(${Math.round(a.x1)}, ${Math.round(a.y1)})
+Start-Sleep -Milliseconds 80
+[H]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
+$steps = 25
+for ($i=1; $i -le $steps; $i++) {
+  $nx = [int](${Math.round(a.x1)} + (${Math.round(a.x2)} - ${Math.round(a.x1)}) * $i / $steps)
+  $ny = [int](${Math.round(a.y1)} + (${Math.round(a.y2)} - ${Math.round(a.y1)}) * $i / $steps)
+  [void][H]::SetCursorPos($nx, $ny)
+  Start-Sleep -Milliseconds 15
+}
+[H]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
+Json @{ dragged=$true }`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  scroll: {
+    description: "Scroll the mouse wheel at the current pointer. Positive is up, negative is down. One notch is 120.",
+    inputSchema: { type: "object", properties: { amount: { type: "number" } }, required: ["amount"] },
+    async run(a) {
+      const d = Math.round(Number(a.amount) || 120);
+      const r = await ps(`[H]::mouse_event(0x0800,0,0,${d},[UIntPtr]::Zero); Json @{ scrolled=${d} }`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  type: {
+    description: "Type text into whatever window is focused. Works with any characters, including unicode.",
+    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    async run(a) {
+      const b64 = Buffer.from(String(a.text ?? ""), "utf8").toString("base64");
+      const r = await ps(`
+$text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))
+$old = Get-Clipboard -Raw -ErrorAction SilentlyContinue
+Set-Clipboard -Value $text -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 120
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+Start-Sleep -Milliseconds 250
+if ($null -ne $old -and $old.Length -lt 100000) { Set-Clipboard -Value $old -ErrorAction SilentlyContinue }
+Json @{ typed=$text.Length; chars=$text.Length }
+`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  press_key: {
+    description: "Press a single key: enter, tab, esc, space, backspace, delete, up/down/left/right, home, end, pageup, pagedown, f1-f12, or a single letter.",
+    inputSchema: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+    async run(a) {
+      const k = String(a.key || "").replace(/'/g, "");
+      const r = await ps(`
+$vk = Vk '${k}'
+[H]::keybd_event($vk,0,0,[UIntPtr]::Zero)
+Start-Sleep -Milliseconds 60
+[H]::keybd_event($vk,0,2,[UIntPtr]::Zero)
+Json @{ pressed='${k}' }`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  hotkey: {
+    description: "Press a key combination, e.g. keys=['ctrl','s'] or ['alt','tab'] or ['win','d'].",
+    inputSchema: {
+      type: "object",
+      properties: { keys: { type: "array", items: { type: "string" } } },
+      required: ["keys"]
+    },
+    async run(a) {
+      const keys = (a.keys || []).map(k => String(k).replace(/'/g, ""));
+      if (!keys.length) return fail("keys is empty");
+      const vks = keys.map(k => `Vk '${k}'`).join(", ");
+      const r = await ps(`
+$keys = @(${vks})
+foreach ($k in $keys) { [H]::keybd_event($k,0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 30 }
+[array]::Reverse($keys)
+foreach ($k in $keys) { [H]::keybd_event($k,0,2,[UIntPtr]::Zero); Start-Sleep -Milliseconds 30 }
+Json @{ hotkey='${keys.join("+")}' }`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  clipboard_get: {
+    description: "Read the current clipboard text.",
+    inputSchema: { type: "object", properties: {} },
+    async run() {
+      const r = await ps(`$t = Get-Clipboard -Raw -ErrorAction SilentlyContinue; Json @{ text=[string]$t }`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  clipboard_set: {
+    description: "Put text on the clipboard.",
+    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    async run(a) {
+      const b64 = Buffer.from(String(a.text ?? ""), "utf8").toString("base64");
+      const r = await ps(`
+$text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))
+Set-Clipboard -Value $text
+Json @{ ok=$true; length=$text.Length }`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  launch: {
+    description: "Start a program or open a file/URL. Examples: notepad, calc, explorer, 'ms-settings:', https://..., or a full path.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string" },
+        args: { type: "string" },
+        wait: { type: "boolean", description: "Wait for it to exit (default false)" }
+      },
+      required: ["target"]
+    },
+    async run(a) {
+      const t = String(a.target || "");
+      const arg = String(a.args || "");
+      const tq = t.replace(/'/g, "''");
+      const aq = arg.replace(/'/g, "''");
+      const wait = a.wait === true ? " -Wait" : "";
+      const r = await ps(`
+$p = if ('${aq}'.Length -gt 0) { Start-Process -FilePath '${tq}' -ArgumentList '${aq}' -PassThru${wait} } else { Start-Process '${tq}' -PassThru${wait} }
+Json @{ started=$true; pid=$p.Id; name=$p.ProcessName }
+`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  processes: {
+    description: "List running processes, optionally filtered by name.",
+    inputSchema: { type: "object", properties: { filter: { type: "string" } } },
+    async run(a) {
+      const f = String(a.filter || "").replace(/'/g, "");
+      const r = await ps(`
+$list = Get-Process -ErrorAction SilentlyContinue | Where-Object { '${f}' -eq '' -or $_.ProcessName -like '*${f}*' } |
+  Sort-Object ProcessName | Select-Object -First 200 Id, ProcessName, @{n='memMB';e={[math]::Round($_.WorkingSet64/1MB,1)}}, MainWindowTitle
+$list | ConvertTo-Json -Compress -Depth 3`);
+      if (!r.ok) return fail(r.error);
+      return { content: [txt(typeof r.value === "string" ? r.value : JSON.stringify(r.value))] };
+    }
+  },
+
+  kill_process: {
+    description: "End a process by name (without .exe) or pid.",
+    inputSchema: { type: "object", properties: { name: { type: "string" }, pid: { type: "number" } } },
+    async run(a) {
+      const name = String(a.name || "").replace(/'/g, "");
+      const pid = Number(a.pid) || 0;
+      const r = await ps(`
+if (${pid} -gt 0) { Stop-Process -Id ${pid} -Force; Json @{ killed=${pid} } } else { $t = Get-Process -Name '${name}' -ErrorAction SilentlyContinue; Stop-Process -Name '${name}' -Force -ErrorAction SilentlyContinue; Json @{ killed='${name}'; count=@($t).Count } }`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  },
+
+  wait: {
+    description: "Pause for N milliseconds while an app loads or animates.",
+    inputSchema: { type: "object", properties: { ms: { type: "number" } }, required: ["ms"] },
+    async run(a) {
+      const ms = Math.max(0, Math.min(600000, Number(a.ms) || 500));
+      await new Promise(res => setTimeout(res, ms));
+      return { content: [txt(`Waited ${ms} ms.`)] };
+    }
+  },
+
+  send_keys_to: {
+    description: "Focus a window by title, then type text into it. Combines focus, wait and typing.",
+    inputSchema: {
+      type: "object",
+      properties: { title: { type: "string" }, text: { type: "string" } },
+      required: ["title", "text"]
+    },
+    async run(a) {
+      const t = String(a.title || "").replace(/'/g, "''");
+      const b64 = Buffer.from(String(a.text ?? ""), "utf8").toString("base64");
+      const r = await ps(`
+$w = FindWin '${t}'
+if (-not $w) { Json @{ found=$false } } else {
+  [void][H]::ShowWindow([IntPtr]$w.hwnd, 9)
+  try { [Microsoft.VisualBasic.Interaction]::AppActivate($w.pid) } catch {}
+  [void][H]::SetForegroundWindow([IntPtr]$w.hwnd)
+  Start-Sleep -Milliseconds 300
+  $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))
+  $old = Get-Clipboard -Raw -ErrorAction SilentlyContinue
+  Set-Clipboard -Value $text -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 120
+  [System.Windows.Forms.SendKeys]::SendWait('^v')
+  Start-Sleep -Milliseconds 250
+  if ($null -ne $old -and $old.Length -lt 100000) { Set-Clipboard -Value $old -ErrorAction SilentlyContinue }
+  Json @{ found=$true; title=$w.title; typed=$text.Length }
+}`);
+      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+    }
+  }
+};
+
+// ------------------------------------------------------------------ MCP glue
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\n"); }
+function reply(id, result) { send({ jsonrpc: "2.0", id, result }); }
+function replyErr(id, code, message) { send({ jsonrpc: "2.0", id, error: { code, message } }); }
+
+async function handle(msg) {
+  const { id, method, params } = msg;
+  if (method === "initialize") {
+    return reply(id, {
+      protocolVersion: (params && params.protocolVersion) || "2024-11-05",
+      capabilities: { tools: {} },
+      serverInfo: { name: "hands", version: "1.0.0" }
+    });
+  }
+  if (method === "notifications/initialized" || method === "initialized") return;
+  if (method === "ping") return reply(id, {});
+  if (method === "tools/list") {
+    return reply(id, {
+      tools: Object.entries(tools).map(([name, t]) => ({
+        name, description: t.description, inputSchema: t.inputSchema
+      }))
+    });
+  }
+  if (method === "tools/call") {
+    const name = params && params.name;
+    const args = (params && params.arguments) || {};
+    const t = tools[name];
+    if (!t) return replyErr(id, -32602, "unknown tool: " + name);
+    try {
+      const res = await t.run(args);
+      return reply(id, res);
+    } catch (e) {
+      return reply(id, { content: [txt("error: " + (e && e.message || e))], isError: true });
+    }
+  }
+  if (id !== undefined) return replyErr(id, -32601, "method not found: " + method);
+}
+
+let buf = "";
+let pending = 0;
+let ended = false;
+function maybeExit() { if (ended && pending === 0) process.exit(0); }
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    let msg;
+    try { msg = JSON.parse(line); } catch { continue; }
+    pending++;
+    handle(msg)
+      .catch(e => {
+        if (msg && msg.id !== undefined) reply(msg.id, { content: [txt("error: " + (e && e.message || e))], isError: true });
+      })
+      .finally(() => { pending--; maybeExit(); });
+  }
+});
+process.stdin.on("end", () => { ended = true; maybeExit(); });
+process.on("uncaughtException", (e) => { /* keep serving */ });

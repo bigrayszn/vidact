@@ -1,0 +1,21 @@
+# Compiled helper, rebuilt automatically on first run
+win/WindowCtl.dll
+*.dll
+
+# Test and run artifacts
+*.log
+*.png
+!docs/**/*.png
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# PowerShell
+*.tmp

@@ -1,0 +1,989 @@
+# win.ps1 - find, focus and script open desktop windows.
+# Fast path: the Win32 code is compiled once into WindowCtl.dll, then loaded.
+# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File win.ps1 <verb> [args]
+
+param([Parameter(ValueFromRemainingArguments = $true)]$Rest)
+
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$src = Join-Path $here 'WindowCtl.cs'
+$dll = Join-Path $here 'WindowCtl.dll'
+
+if (-not (Test-Path $dll) -or (Get-Item $src).LastWriteTime -gt (Get-Item $dll).LastWriteTime) {
+    $code = Get-Content -LiteralPath $src -Raw
+    Add-Type -TypeDefinition $code -Language CSharp -OutputAssembly $dll -OutputType Library `
+        -ReferencedAssemblies 'System.Drawing.dll', 'System.Windows.Forms.dll'
+}
+
+Add-Type -Path $dll
+
+# Make this process DPI aware before anything reads the screen. On a scaled
+# display an unaware process sees a shrunken desktop (e.g. 1707x1067 instead of
+# 2560x1600), so screenshots come back downscaled, OCR misses small text and
+# clicks land in the wrong place.
+try {
+    if (-not ('WinCtlDpi' -as [type])) {
+        Add-Type -Namespace WinCtl -Name Dpi -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool SetProcessDPIAware();
+'@
+    }
+    [void][WinCtl.Dpi]::SetProcessDPIAware()
+} catch { }
+
+function Get-Windows {
+    param([bool]$IncludeHidden = $false)
+    if ($IncludeHidden) { return [WindowCtl.Ctrl]::List($false) }
+    return [WindowCtl.Ctrl]::List($true)
+}
+
+# Snapshot of visible hwnd -> title, used to prove that an action changed something.
+function Get-WindowKeys {
+    $map = @{}
+    foreach ($w in (Get-Windows)) { $map[[string]$w.Hwnd] = [string]$w.Title }
+    return $map
+}
+
+function Test-Match {
+    param($Win, [string]$Selector)
+    if ($Selector -like 'hwnd:*') { return $Win.Hwnd -eq [long]$Selector.Substring(5) }
+    if ($Selector -like 'pid:*') { return $Win.Pid -eq [int]$Selector.Substring(4) }
+    if ($Selector -like 'class:*') { return $Win.ClassName -ieq $Selector.Substring(6) }
+    if ($Selector -like 'proc:*') {
+        $name = $Selector.Substring(5)
+        $bare = $name -replace '\.exe$', ''
+        return ($Win.Process -ieq $bare) -or ($Win.Process -ieq $name)
+    }
+    if ($Selector.StartsWith('0x')) { return $Win.Hwnd -eq [long]$Selector }
+    if ($Win.Title.Length -eq 0) { return $false }
+    if ($Selector -match '[*?]') { return $Win.Title -like $Selector }
+    return $Win.Title.IndexOf($Selector, [StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+
+function Find-Target {
+    param([string]$Selector, [bool]$IncludeHidden = $false, [switch]$First)
+    if (-not $Selector) { throw 'No window selector given. Use a title part, 0xHWND, pid:1234, proc:notepad or class:Notepad.' }
+    $matches = @(Get-Windows -IncludeHidden $IncludeHidden | Where-Object { Test-Match -Win $_ -Selector $Selector })
+    if ($matches.Count -eq 0) { throw "No window matched '$Selector'." }
+    if ($matches.Count -gt 1 -and -not $First) {
+        $lines = ($matches | ForEach-Object { '    ' + $_.Line() }) -join "`n"
+        throw "Selector '$Selector' matched $($matches.Count) windows, so nothing was done.`nUse 0xHWND or pid: for one window, or add --first to take the first one.`n$lines"
+    }
+    $best = $matches | Where-Object { -not $_.Minimized } | Select-Object -First 1
+    if (-not $best) { $best = $matches[0] }
+    return $best
+}
+
+# Windows shell and overlay windows: acting on them closes the desktop or a system flyout.
+$script:ShellClasses = @(
+    'Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd',
+    'Windows.UI.Core.CoreWindow', 'SHELLDLL_DefView', 'SysListView32'
+)
+$script:ShellProcesses = @('LockApp', 'TextInputHost', 'ShellExperienceHost', 'StartMenuExperienceHost', 'SearchHost')
+
+function Assert-Actable {
+    param($Win, [bool]$Force)
+    if ($Force) { return }
+    if ($script:ShellClasses -contains $Win.ClassName) {
+        throw "Refused: '$($Win.Title)' is a Windows shell window (class $($Win.ClassName)). Add --force to act on it anyway."
+    }
+    if ($script:ShellProcesses -contains $Win.Process) {
+        throw "Refused: '$($Win.Title)' is a Windows system window (process $($Win.Process)). Add --force to act on it anyway."
+    }
+}
+
+function Show-Win {
+    param($Win)
+    Write-Output $Win.Line()
+}
+
+function Load-Uia {
+    if (-not ('System.Windows.Automation.AutomationElement' -as [type])) {
+        Add-Type -AssemblyName UIAutomationClient
+        Add-Type -AssemblyName UIAutomationTypes
+    }
+}
+
+function Get-UiaRoot {
+    param([long]$Hwnd)
+    Load-Uia
+    return [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+}
+
+function Get-UiaRows {
+    param([long]$Hwnd, [int]$Max = 60)
+    $root = Get-UiaRoot -Hwnd $Hwnd
+    if (-not $root) { return @() }
+    $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition)
+    $shown = New-Object System.Collections.ArrayList
+    $hidden = New-Object System.Collections.ArrayList
+    foreach ($el in $all) {
+        if (($shown.Count + $hidden.Count) -ge ($Max * 4)) { break }
+        $c = $el.Current
+        $name = $c.Name
+        $id = $c.AutomationId
+        if (-not $name -and -not $id) { continue }
+        $type = $c.ControlType.ProgrammaticName -replace 'ControlType\.', ''
+        $flags = ''
+        if ($c.IsOffscreen) { $flags += ' offscreen' }
+        if (-not $c.IsEnabled) { $flags += ' disabled' }
+        $line = ('- {0} "{1}" id={2}{3}' -f $type, $name, $id, $flags)
+        if ($c.IsOffscreen) { [void]$hidden.Add($line) } else { [void]$shown.Add($line) }
+    }
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($line in $shown) { if ($rows.Count -ge $Max) { break }; [void]$rows.Add($line) }
+    foreach ($line in $hidden) { if ($rows.Count -ge $Max) { break }; [void]$rows.Add($line) }
+    return $rows
+}
+
+function Find-UiaElement {
+    param([long]$Hwnd, [string]$Name)
+    $root = Get-UiaRoot -Hwnd $Hwnd
+    if (-not $root) { return $null }
+    $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition)
+    $exactOff = $null
+    $containsOn = $null
+    $containsOff = $null
+    foreach ($el in $all) {
+        $c = $el.Current
+        if (-not $c.Name) { continue }
+        $exact = $c.Name -ieq $Name
+        $partial = $c.Name.IndexOf($Name, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        if ($exact) {
+            if (-not $c.IsOffscreen) { return $el }
+            if (-not $exactOff) { $exactOff = $el }
+        } elseif ($partial) {
+            if (-not $c.IsOffscreen -and -not $containsOn) { $containsOn = $el }
+            elseif (-not $containsOff) { $containsOff = $el }
+        }
+    }
+    if ($exactOff) { return $exactOff }
+    if ($containsOn) { return $containsOn }
+    return $containsOff
+}
+
+function Invoke-UiaElement {
+    param($Element)
+    $pattern = $null
+    if ($Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Invoke()
+        return $true
+    }
+    if ($Element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+        $pattern.Select()
+        return $true
+    }
+    try {
+        $r = $Element.Current.BoundingRectangle
+        if ($r.Width -le 0 -or $r.Height -le 0) { return $false }
+        $x = [int]($r.X + $r.Width / 2)
+        $y = [int]($r.Y + $r.Height / 2)
+        [void][WindowCtl.Ctrl]::ClickScreen($x, $y)
+        return $true
+    } catch { return $false }
+}
+
+function Get-UiaText {
+    param([long]$Hwnd)
+    $root = Get-UiaRoot -Hwnd $Hwnd
+    if (-not $root) { return '' }
+    $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition)
+    $parts = New-Object System.Collections.ArrayList
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($el in $all) {
+        $pattern = $null
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
+            try {
+                $t = $pattern.DocumentRange.GetText(-1)
+                if ($t) { [void]$parts.Add($t.Trim()) }
+            } catch { }
+            continue
+        }
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+            try {
+                $v = $pattern.Current.Value
+                if ($v -and $seen.Add($v)) { [void]$parts.Add($v) }
+            } catch { }
+            continue
+        }
+        $n = $el.Current.Name
+        if ($n -and $seen.Add($n)) { [void]$parts.Add($n) }
+    }
+    return ($parts -join ' | ')
+}
+
+function Split-ArgLine {
+    param([string]$Line)
+    $list = New-Object System.Collections.ArrayList
+    $sb = New-Object System.Text.StringBuilder
+    $inQuote = $false
+    foreach ($ch in $Line.ToCharArray()) {
+        if ($ch -eq '"') { $inQuote = -not $inQuote; continue }
+        if (-not $inQuote -and [char]::IsWhiteSpace($ch)) {
+            if ($sb.Length -gt 0) { [void]$list.Add($sb.ToString()); [void]$sb.Clear() }
+            continue
+        }
+        [void]$sb.Append($ch)
+    }
+    if ($sb.Length -gt 0) { [void]$list.Add($sb.ToString()) }
+    return $list.ToArray()
+}
+
+# --- screen text (Windows built-in OCR, no download needed) ---
+
+function Load-Ocr {
+    if ($script:ocrReady) { return }
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+    $null = [Windows.Storage.StorageFile, Windows.Foundation, ContentType = WindowsRuntime]
+    $script:asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+        $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    $script:ocrReady = $true
+}
+
+function Await-Op {
+    param($Operation, [Type]$ResultType)
+    $asTask = $script:asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($Operation))
+    $netTask.Wait(-1) | Out-Null
+    return $netTask.Result
+}
+
+function Invoke-OcrFile {
+    param([string]$Path)
+    Load-Ocr
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    if (-not $engine) {
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('en-US'))
+    }
+    if (-not $engine) { throw 'No OCR language is installed on this PC.' }
+
+    $file = Await-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync($Path)) ([Windows.Storage.StorageFile])
+    $stream = Await-Op ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $decoder = Await-Op ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Await-Op ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $result = Await-Op ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    # Release the decoded bitmap before the caller deletes the file, or the file
+    # stays locked and the next capture to the same path fails with GDI+ error.
+    $bitmap.Dispose()
+    $stream.Dispose()
+
+    # Words come back in image pixels; the caller maps them onto screen pixels.
+    $lines = New-Object System.Collections.ArrayList
+    foreach ($line in $result.Lines) {
+        $words = New-Object System.Collections.ArrayList
+        foreach ($word in $line.Words) {
+            $r = $word.BoundingRect
+            [void]$words.Add([pscustomobject]@{
+                Text = $word.Text
+                X    = [double]($r.X + $r.Width / 2)
+                Y    = [double]($r.Y + $r.Height / 2)
+            })
+        }
+        [void]$lines.Add([pscustomobject]@{ Text = $line.Text; Words = $words })
+    }
+    return $lines
+}
+
+# Small text needs a bigger picture. A huge picture costs time, so the work
+# stays under about 8 million pixels.
+function Get-OcrScale {
+    param([int]$Width, [int]$Height, [double]$Wanted = 0)
+    if ($Wanted -gt 0) { return $Wanted }
+    if ($Width -le 0) { return 2.0 }
+    $s = 2.0
+    if ($Width -lt 700) { $s = 3.0 } elseif ($Width -ge 1400) { $s = 1.0 }
+    while ((($Width * $s) * ($Height * $s)) -gt 8000000 -and $s -gt 1.0) {
+        $s = $s - 0.5
+        if ($s -lt 1.0) { $s = 1.0 }
+    }
+    return $s
+}
+
+# Read one window. -Mode behind captures a covered window without raising it.
+function Get-OcrWords {
+    param([long]$Hwnd, [double]$Scale = 0, [string]$Mode = 'auto')
+    Load-Ocr
+    $win = [WindowCtl.Ctrl]::Get($Hwnd)
+    if (-not $win) { throw 'The window is gone.' }
+    $s = Get-OcrScale -Width $win.Width -Height $win.Height -Wanted $Scale
+    $script:lastOcrScale = $s
+    $m = switch ($Mode) { 'live' { 1 } 'behind' { 2 } default { 0 } }
+    $tag = 'winctl-ocr-' + $Hwnd + '-' + [Guid]::NewGuid().ToString('N')
+    $shot = Join-Path $env:TEMP ($tag + '.png')
+    if (-not [WindowCtl.Ctrl]::CaptureScaled($Hwnd, $shot, $s, $m)) {
+        Remove-Item -LiteralPath $shot -Force -ErrorAction SilentlyContinue
+        if ($m -eq 2) { throw 'Could not capture that window without raising it. Try it without --behind, or use "see --screen".' }
+        throw 'Could not capture the window for OCR.'
+    }
+    $lines = Invoke-OcrFile -Path $shot
+    foreach ($line in $lines) {
+        foreach ($word in $line.Words) {
+            $word.X = [int]($win.Left + $word.X / $s)
+            $word.Y = [int]($win.Top + $word.Y / $s)
+        }
+    }
+    Remove-Item -LiteralPath $shot -Force -ErrorAction SilentlyContinue
+    return $lines
+}
+
+# Look at the whole desktop, or one part of it, in one pass. Coordinates are
+# screen pixels, so any word a model reads here can be clicked directly.
+function Get-OcrScreen {
+    param([int]$X = 0, [int]$Y = 0, [int]$W = 0, [int]$H = 0, [double]$Scale = 0)
+    Load-Ocr
+    Add-Type -AssemblyName System.Windows.Forms
+    if ($W -le 0 -or $H -le 0) {
+        $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+        $X = $vs.X
+        $Y = $vs.Y
+        $W = $vs.Width
+        $H = $vs.Height
+    }
+    $s = Get-OcrScale -Width $W -Height $H -Wanted $Scale
+    $script:lastOcrScale = $s
+    $shot = Join-Path $env:TEMP ('winctl-ocr-screen-' + [Guid]::NewGuid().ToString('N') + '.png')
+    if (-not [WindowCtl.Ctrl]::CaptureScreenScaled($X, $Y, $W, $H, $shot, $s)) {
+        throw 'Could not capture the screen.'
+    }
+    $lines = Invoke-OcrFile -Path $shot
+    foreach ($line in $lines) {
+        foreach ($word in $line.Words) {
+            $word.X = [int]($X + $word.X / $s)
+            $word.Y = [int]($Y + $word.Y / $s)
+        }
+    }
+    Remove-Item -LiteralPath $shot -Force -ErrorAction SilentlyContinue
+    return $lines
+}
+
+# Read any picture file: a saved screenshot, a photo, a captured frame.
+function Get-OcrImageFile {
+    param([string]$Path, [double]$Scale = 0)
+    Load-Ocr
+    Add-Type -AssemblyName System.Drawing
+    if (-not (Test-Path -LiteralPath $Path)) { throw "No image at '$Path'." }
+    $full = (Resolve-Path -LiteralPath $Path).Path
+    $img = [System.Drawing.Image]::FromFile($full)
+    $w = $img.Width
+    $h = $img.Height
+    $img.Dispose()
+    $s = Get-OcrScale -Width $w -Height $h -Wanted $Scale
+    $script:lastOcrScale = $s
+    $use = $full
+    $temp = $null
+    if ([Math]::Abs($s - 1.0) -gt 0.01) {
+        $temp = Join-Path $env:TEMP ('winctl-ocr-file-' + [Guid]::NewGuid().ToString('N') + '.png')
+        $img = [System.Drawing.Image]::FromFile($full)
+        $bmp = New-Object System.Drawing.Bitmap([int]($w * $s), [int]($h * $s))
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $g.DrawImage($img, 0, 0, $bmp.Width, $bmp.Height)
+        $bmp.Save($temp, [System.Drawing.Imaging.ImageFormat]::Png)
+        $g.Dispose()
+        $bmp.Dispose()
+        $img.Dispose()
+        $use = $temp
+    }
+    $lines = Invoke-OcrFile -Path $use
+    foreach ($line in $lines) {
+        foreach ($word in $line.Words) {
+            $word.X = [int]($word.X / $s)
+            $word.Y = [int]($word.Y / $s)
+        }
+    }
+    if ($temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+    return $lines
+}
+
+function Find-TextInLines {
+    param($Lines, [string]$Needle)
+    if (-not $Needle) { return $null }
+
+    # Flatten every OCR word into one reading-order stream, keeping the word it
+    # came from. Searching that stream lets a phrase match even when OCR wraps
+    # it across lines ("lazy" / "dogs .") or splits punctuation ("report. txt").
+    $flat = New-Object System.Collections.ArrayList
+    foreach ($line in $Lines) {
+        foreach ($word in $line.Words) {
+            if ($word.Text) { [void]$flat.Add($word) }
+        }
+    }
+    if ($flat.Count -eq 0) { return $null }
+
+    $compact = New-Object System.Text.StringBuilder
+    $owner = New-Object System.Collections.ArrayList
+    foreach ($word in $flat) {
+        foreach ($ch in $word.Text.ToLowerInvariant().ToCharArray()) {
+            if ([char]::IsLetterOrDigit($ch)) {
+                [void]$compact.Append($ch)
+                [void]$owner.Add($word)
+            }
+        }
+    }
+
+    $needle = ($Needle.ToLowerInvariant() -replace '[^a-z0-9]', '')
+    if (-not $needle) { return $null }
+    $pos = $compact.ToString().IndexOf($needle, [StringComparison]::Ordinal)
+    if ($pos -ge 0 -and $pos -lt $owner.Count) { return $owner[$pos] }
+
+    # Partial: the longest distinctive word of the phrase on its own.
+    $anchor = @($Needle.ToLowerInvariant() -split '[^a-z0-9]+' | Where-Object { $_.Length -ge 4 } | Sort-Object Length -Descending | Select-Object -First 1)
+    if ($anchor.Count -gt 0) {
+        $pos = $compact.ToString().IndexOf($anchor[0], [StringComparison]::Ordinal)
+        if ($pos -ge 0 -and $pos -lt $owner.Count) { return $owner[$pos] }
+    }
+    return $null
+}
+
+# --- look / find / click, with no flags, for small models ---
+
+function Show-ScreenText {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lines = Get-OcrScreen
+    Add-Type -AssemblyName System.Windows.Forms
+    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $words = 0
+    foreach ($l in $lines) { $words += $l.Words.Count }
+    $sw.Stop()
+    Write-Output ("look screen=" + $vs.Width + "x" + $vs.Height + " lines=" + $lines.Count + " words=" + $words + " scale=$($script:lastOcrScale) ms=$($sw.ElapsedMilliseconds)")
+    foreach ($line in $lines) {
+        if ($line.Words.Count -eq 0) { continue }
+        $first = $line.Words[0]
+        Write-Output ("[" + $first.X + "," + $first.Y + "] " + $line.Text)
+    }
+}
+
+function Show-WindowText {
+    param($Win, [string]$Mode = 'auto')
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lines = Get-OcrWords -Hwnd $Win.Hwnd -Mode $Mode
+    $words = 0
+    foreach ($l in $lines) { $words += $l.Words.Count }
+    $sw.Stop()
+    Write-Output ("look hwnd=0x" + $Win.Hwnd.ToString('X') + " title='" + $Win.Title + "' lines=" + $lines.Count + " words=" + $words + " scale=$($script:lastOcrScale) ms=$($sw.ElapsedMilliseconds)")
+    foreach ($line in $lines) {
+        if ($line.Words.Count -eq 0) { continue }
+        $first = $line.Words[0]
+        Write-Output ("[" + $first.X + "," + $first.Y + "] " + $line.Text)
+    }
+}
+
+function Invoke-FindText {
+    param([string]$Needle, [bool]$Click, $Win)
+    $target = $null
+    $where = ''
+    if ($Win) {
+        $hit = Find-TextInLines -Lines (Get-OcrWords -Hwnd $Win.Hwnd) -Needle $Needle
+        $target = $Win
+        $where = "in window 0x$($Win.Hwnd.ToString('X'))"
+    } else {
+        # Look at the whole screen first. If the phrase is split by an
+        # overlapping window, fall back to reading each window on its own.
+        $hit = $null
+        try { $hit = Find-TextInLines -Lines (Get-OcrScreen) -Needle $Needle } catch {}
+        $where = 'on the screen'
+        if (-not $hit) {
+            foreach ($cand in @(Get-Windows | Select-Object -First 16)) {
+                try {
+                    $h = Find-TextInLines -Lines (Get-OcrWords -Hwnd $cand.Hwnd) -Needle $Needle
+                    if ($h) { $hit = $h; $target = $cand; $where = "in window '$($cand.Title)'"; break }
+                } catch {}
+            }
+        }
+    }
+    if (-not $hit) { throw "Text '$Needle' was not found $where." }
+    if (-not $Click) {
+        return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) $where"
+    }
+    if ($target) {
+        [void][WindowCtl.Ctrl]::Focus($target.Hwnd)
+        Start-Sleep -Milliseconds 150
+    }
+    if (-not [WindowCtl.Ctrl]::ClickScreen($hit.X, $hit.Y)) {
+        return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=failed"
+    }
+    return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=ok cursor=$([WindowCtl.Ctrl]::CursorPosition()) $where"
+}
+
+function Test-ExplicitSelector {
+    param([string]$Selector)
+    if (-not $Selector) { return $false }
+    if ($Selector -match '^0x[0-9A-Fa-f]+$') { return $true }
+    if ($Selector -like 'hwnd:*') { return $true }
+    if ($Selector -like 'pid:*') { return $true }
+    return $false
+}
+
+# Typing and clicking need a window named exactly, or an explicit --force.
+function Assert-Explicit {
+    param([string]$Selector, [string]$Verb, [bool]$Force)
+    if ($Force) { return }
+    if (Test-ExplicitSelector $Selector) { return }
+    throw "Refused: '$Verb' needs one exact window. Use 0xHWND or pid:1234, or add --force. Selector was '$Selector'."
+}
+
+function Get-WindowTextSafe {
+    param([long]$Hwnd)
+    try { return (Get-UiaText -Hwnd $Hwnd) } catch { return '' }
+}
+
+function Get-ActionTarget {
+    param([string]$Selector, [switch]$First, [switch]$Force)
+    $w = Find-Target -Selector $Selector -First:$First
+    Assert-Actable -Win $w -Force:$Force
+    return $w
+}
+
+function Invoke-Verb {
+    param([string[]]$ArgList)
+
+                if ($ArgList.Count -eq 0) { throw 'Give a verb: list, active, find, focus, type, keys, click, rect, move, min, max, restore, close, shot, wait, run, clip-get, clip-set, uia, uia-text, uia-click, uia-set.' }
+
+    $verb = $ArgList[0].ToLowerInvariant()
+    $rest = @()
+    if ($ArgList.Count -gt 1) { $rest = $ArgList[1..($ArgList.Count - 1)] }
+
+    $first = $false
+    $force = $false
+    $clean = New-Object System.Collections.ArrayList
+    foreach ($a in $rest) {
+        if ($a -eq '--first') { $first = $true; continue }
+        if ($a -eq '--force') { $force = $true; continue }
+        [void]$clean.Add($a)
+    }
+    $rest = $clean.ToArray()
+
+    switch ($verb) {
+        'list' {
+            $hidden = $false
+            $filter = $null
+            foreach ($a in $rest) {
+                if ($a -eq '--all') { $hidden = $true } else { $filter = $a }
+            }
+            $rows = @(Get-Windows -IncludeHidden $hidden)
+            if ($filter) { $rows = @($rows | Where-Object { Test-Match -Win $_ -Selector $filter }) }
+            foreach ($w in $rows) { Show-Win -Win $w }
+            return "count=$($rows.Count)"
+        }
+        'active' {
+            $h = [WindowCtl.Ctrl]::Foreground()
+            $w = [WindowCtl.Ctrl]::Get($h)
+            if ($w) { Show-Win -Win $w } else { 'no foreground window' }
+            return
+        }
+        'find' {
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            Show-Win -Win $w
+            return "hwnd=0x$($w.Hwnd.ToString('X'))"
+        }
+        'focus' {
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $ok = [WindowCtl.Ctrl]::Focus($w.Hwnd)
+            return "focus=$ok 0x$($w.Hwnd.ToString('X')) $($w.Title)"
+        }
+        'type' {
+            Assert-Explicit -Selector $rest[0] -Verb 'type' -Force $force
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            # 12 ms between keys: fast, and no dropped characters in Notepad and Explorer.
+            # 12 ms between keys: fast, and no dropped characters in Notepad and Explorer.
+            $delay = 12
+            $parts = New-Object System.Collections.ArrayList
+            for ($i = 1; $i -lt $rest.Count; $i++) {
+                if ($rest[$i] -eq '--delay') { $i++; $delay = [int]$rest[$i]; continue }
+                [void]$parts.Add($rest[$i])
+            }
+            $text = ($parts -join ' ')
+            if (-not $text) { throw 'Give the text to type.' }
+            $before = Get-WindowTextSafe -Hwnd $w.Hwnd
+            if (-not [WindowCtl.Ctrl]::TypeText($w.Hwnd, $text, $delay)) {
+                return "type=failed 0x$($w.Hwnd.ToString('X'))"
+            }
+            Start-Sleep -Milliseconds 250
+            $after = Get-WindowTextSafe -Hwnd $w.Hwnd
+            if ($after.Length -gt 0 -and $after.Contains($text.Trim())) {
+                return "type=ok 0x$($w.Hwnd.ToString('X')) chars=$($text.Length) verified=yes"
+            }
+            $proof = if ($after -ne $before) { 'verified=changed' } else { 'verified=no' }
+            $status = if ($after -ne $before) { 'ok' } else { 'sent' }
+            return "type=$status 0x$($w.Hwnd.ToString('X')) chars=$($text.Length) $proof"
+        }
+        'keys' {
+            if ($rest.Count -lt 2) { throw 'Give a window and the keys, for example: keys Notepad "^s"' }
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $keys = ($rest[1..($rest.Count - 1)] -join ' ')
+            $hex = '0x' + $w.Hwnd.ToString('X')
+
+            # A key press reaches the window only when that window holds the keyboard
+            # focus. SendInput sends to the focused thread, so check the focus first.
+            [void][WindowCtl.Ctrl]::Focus($w.Hwnd)
+            Start-Sleep -Milliseconds 200
+            $fg = [WindowCtl.Ctrl]::Foreground()
+            if ($fg -ne $w.Hwnd) {
+                $who = [WindowCtl.Ctrl]::Get($fg)
+                $name = if ($who) { "'$($who.Title)'" } else { 'none' }
+                return "keys=failed $hex keys=$keys reason=not_foreground focus=$name"
+            }
+            $focus = [WindowCtl.Ctrl]::FocusedWindow($w.Hwnd)
+            if ($focus -eq 0) {
+                return "keys=failed $hex keys=$keys reason=no_focus_control (this window turned input off)"
+            }
+            if ([WindowCtl.Ctrl]::RootWindow($focus) -ne $w.Hwnd) {
+                return "keys=failed $hex keys=$keys reason=focus_in_other_window focus=0x$($focus.ToString('X'))"
+            }
+
+            $before = Get-WindowKeys
+            $textBefore = Get-WindowTextSafe -Hwnd $w.Hwnd
+            if (-not [WindowCtl.Ctrl]::SendCombo($w.Hwnd, $keys)) {
+                return "keys=failed $hex keys=$keys reason=send_input_refused"
+            }
+            Start-Sleep -Milliseconds 500
+
+            $evidence = New-Object System.Collections.ArrayList
+            if (-not [WindowCtl.Ctrl]::Exists($w.Hwnd)) {
+                [void]$evidence.Add('window_closed=yes')
+            } else {
+                $after = Get-WindowKeys
+                $titleAfter = $after[[string]$w.Hwnd]
+                $titleBefore = $before[[string]$w.Hwnd]
+                $newWindows = @($after.Keys | Where-Object { -not $before.ContainsKey($_) })
+                if ($newWindows.Count -gt 0) {
+                    $titles = ($newWindows | ForEach-Object { $after[$_] }) -join ' | '
+                    [void]$evidence.Add("new_window=$titles")
+                }
+                if ($titleAfter -and $titleBefore -and $titleAfter -ne $titleBefore) {
+                    [void]$evidence.Add("title_changed='$titleAfter'")
+                }
+                $textAfter = Get-WindowTextSafe -Hwnd $w.Hwnd
+                if ($textAfter -ne $textBefore) { [void]$evidence.Add('text_changed=yes') }
+            }
+            if ($evidence.Count -gt 0) {
+                return "keys=ok $hex keys=$keys focus=0x$($focus.ToString('X')) $($evidence -join ' ')"
+            }
+            return "keys=delivered $hex keys=$keys focus=0x$($focus.ToString('X')) effect=none (key reached the window, but nothing visible changed)"
+        }
+        'click' {
+            Assert-Explicit -Selector $rest[0] -Verb 'click' -Force $force
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $x = [int]$rest[1]
+            $y = [int]$rest[2]
+            $cursor = $rest -contains '--cursor'
+            if (-not [WindowCtl.Ctrl]::ClickAt($w.Hwnd, $x, $y, $cursor)) {
+                return "click=failed 0x$($w.Hwnd.ToString('X')) at=$x,$y"
+            }
+            if ($cursor) {
+                $pos = [WindowCtl.Ctrl]::CursorPosition()
+                return "click=ok 0x$($w.Hwnd.ToString('X')) at=$x,$y cursor=$pos"
+            }
+            # A posted click is only real if a control of this window was under the point.
+            $child = [WindowCtl.Ctrl]::WindowAt($w.Hwnd, $x, $y)
+            if ($child -eq 0) {
+                return "click=outside 0x$($w.Hwnd.ToString('X')) at=$x,$y"
+            }
+            return "click=posted 0x$($w.Hwnd.ToString('X')) at=$x,$y into=0x$($child.ToString('X'))"
+        }
+        'rect' {
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            Show-Win -Win $w
+            return "rect=$($w.Left),$($w.Top) $($w.Width)x$($w.Height)"
+        }
+        'move' {
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $x = [int]$rest[1]
+            $y = [int]$rest[2]
+            $cw = 0
+            $ch = 0
+            if ($rest.Count -ge 4) { $cw = [int]$rest[3] }
+            if ($rest.Count -ge 5) { $ch = [int]$rest[4] }
+            [void][WindowCtl.Ctrl]::Move($w.Hwnd, $x, $y, $cw, $ch)
+            Start-Sleep -Milliseconds 150
+            $now = [WindowCtl.Ctrl]::Get($w.Hwnd)
+            $moved = ([Math]::Abs($now.Left - $x) -le 2) -and ([Math]::Abs($now.Top - $y) -le 2)
+            $sized = $true
+            if ($cw -gt 0 -and $ch -gt 0) {
+                $sized = ([Math]::Abs($now.Width - $cw) -le 4) -and ([Math]::Abs($now.Height - $ch) -le 4)
+            }
+            $status = if ($moved -and $sized) { 'ok' } else { 'differs' }
+            return "move=$status rect=$($now.Left),$($now.Top) $($now.Width)x$($now.Height) 0x$($w.Hwnd.ToString('X'))"
+        }
+        'state' {
+            if ($rest.Count -lt 2) { throw 'Give a window and a state: min, max or normal.' }
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $want = $rest[1].ToLowerInvariant()
+            switch ($want) {
+                'min' { [void][WindowCtl.Ctrl]::Minimize($w.Hwnd) }
+                'max' { [void][WindowCtl.Ctrl]::Maximize($w.Hwnd) }
+                'normal' { [void][WindowCtl.Ctrl]::Restore($w.Hwnd) }
+                default { throw "Unknown state '$want'. Use min, max or normal." }
+            }
+            Start-Sleep -Milliseconds 200
+            $now = [WindowCtl.Ctrl]::Get($w.Hwnd)
+            $actual = if ($now.Minimized) { 'min' } elseif ($now.Maximized) { 'max' } else { 'normal' }
+            $status = if ($actual -eq $want) { 'ok' } else { 'differs' }
+            return "state=$status now=$actual 0x$($w.Hwnd.ToString('X'))"
+        }
+        'close' {
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            [void][WindowCtl.Ctrl]::Close($w.Hwnd)
+            $closed = $false
+            for ($i = 0; $i -lt 10; $i++) {
+                Start-Sleep -Milliseconds 100
+                if (-not [WindowCtl.Ctrl]::Exists($w.Hwnd)) { $closed = $true; break }
+            }
+            $status = if ($closed) { 'ok' } else { 'blocked' }
+            return "close=$status 0x$($w.Hwnd.ToString('X')) $($w.Title)"
+        }
+        'shot' {
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $path = $rest[1]
+            if (-not [System.IO.Path]::IsPathRooted($path)) {
+                $path = Join-Path (Get-Location) $path
+            }
+            $parent = Split-Path -Parent $path
+            if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+                New-Item -ItemType Directory -Force -Path $parent | Out-Null
+            }
+            if (-not [WindowCtl.Ctrl]::SaveShot($w.Hwnd, $path)) {
+                return "shot=failed file=$path"
+            }
+            $bytes = (Get-Item -LiteralPath $path).Length
+            $status = if ($bytes -gt 1000) { 'ok' } else { 'small' }
+            return "shot=$status bytes=$bytes file=$path"
+        }
+        'wait' {
+            $selector = $rest[0]
+            $seconds = 10
+            if ($rest.Count -ge 2) { $seconds = [double]$rest[1] }
+            $deadline = (Get-Date).AddSeconds($seconds)
+            while ((Get-Date) -lt $deadline) {
+                $hit = $null
+                try { $hit = Find-Target -Selector $selector -IncludeHidden $true -First } catch { }
+                if ($hit) {
+                    return "wait=found 0x$($hit.Hwnd.ToString('X')) $($hit.Title)"
+                }
+                Start-Sleep -Milliseconds 120
+            }
+            throw "No window matched '$selector' in $seconds seconds."
+        }
+        'see' {
+            # One look at the PC. Prints every visible line with the screen
+            # coordinate of its first word, so a model can read and then click.
+            $selector = @($rest | Where-Object { $_ -and $_ -ne '--screen' } | Select-Object -First 1)
+            if (($rest -contains '--screen') -or ($selector.Count -eq 0)) {
+                Show-ScreenText
+                return
+            }
+            $w = Get-ActionTarget -Selector $selector[0] -First:$first -Force:$force
+            Show-WindowText -Win $w
+            return
+        }
+        'look' {
+            # No flags: look at the whole screen.
+            Show-ScreenText
+            return
+        }
+        'lookwin' {
+            # Look at one window. --behind reads it while it stays covered.
+            if ($rest.Count -lt 1) { throw 'Give a window, for example: lookwin Notepad' }
+            $mode = if ($rest -contains '--behind') { 'behind' } else { 'auto' }
+            $sel = @($rest | Where-Object { $_ -ne '--behind' })
+            $w = Get-ActionTarget -Selector $sel[0] -First:$first -Force:$force
+            Show-WindowText -Win $w -Mode $mode
+            return
+        }
+        'findword' {
+            # No flags: find words on the whole screen.
+            $needle = ($rest -join ' ')
+            if (-not $needle) { throw 'Give the words to find, for example: findword Save as' }
+            return (Invoke-FindText -Needle $needle -Click $false)
+        }
+        'clickword' {
+            # No flags: find words on the whole screen and click them.
+            $needle = ($rest -join ' ')
+            if (-not $needle) { throw 'Give the words to click, for example: clickword Save as' }
+            return (Invoke-FindText -Needle $needle -Click $true)
+        }
+        'findwordwin' {
+            # No flags: find words inside one window, then optionally click.
+            if ($rest.Count -lt 2) { throw 'Give a window and the words, for example: findwordwin Notepad Save as' }
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $needle = ($rest[1..($rest.Count - 1)] -join ' ')
+            return (Invoke-FindText -Needle $needle -Click $false -Win $w)
+        }
+        'clickwordwin' {
+            if ($rest.Count -lt 2) { throw 'Give a window and the words, for example: clickwordwin Notepad Save as' }
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $needle = ($rest[1..($rest.Count - 1)] -join ' ')
+            return (Invoke-FindText -Needle $needle -Click $true -Win $w)
+        }
+        'ocr' {
+            # Read text from a window, a covered window, a piece of the screen,
+            # or any image file.
+            $behind = $rest -contains '--behind'
+            $screen = $rest -contains '--screen'
+            $scale = 0.0
+            $file = $null
+            $sel = New-Object System.Collections.ArrayList
+            for ($i = 0; $i -lt $rest.Count; $i++) {
+                $a = $rest[$i]
+                if ($a -eq '--behind' -or $a -eq '--screen') { continue }
+                if ($a -eq '--scale') {
+                    if ($i + 1 -ge $rest.Count) { throw 'Give a number after --scale.' }
+                    $i++
+                    $scale = [double]$rest[$i]
+                    continue
+                }
+                if ($a -eq '--file') {
+                    if ($i + 1 -ge $rest.Count) { throw 'Give an image path after --file.' }
+                    $i++
+                    $file = $rest[$i]
+                    continue
+                }
+                [void]$sel.Add($a)
+            }
+            if ($sel.Count -eq 0 -and -not $file -and -not $screen -and -not $behind) { throw 'Give a window, --file <image>, or --screen.' }
+
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            if ($file) {
+                $lines = Get-OcrImageFile -Path $file -Scale $scale
+                $where = "file=$file"
+            } elseif ($screen) {
+                $lines = Get-OcrScreen -Scale $scale
+                $where = 'screen'
+            } else {
+                $w = Get-ActionTarget -Selector $sel[0] -First:$first -Force:$force
+                $mode = if ($behind) { 'behind' } else { 'auto' }
+                $lines = Get-OcrWords -Hwnd $w.Hwnd -Scale $scale -Mode $mode
+                $where = '0x' + $w.Hwnd.ToString('X')
+            }
+            foreach ($line in $lines) { Write-Output $line.Text }
+            $words = 0
+            foreach ($line in $lines) { $words += $line.Words.Count }
+            $sw.Stop()
+            $status = if ($lines.Count -eq 0) { 'empty' } else { 'ok' }
+            return "ocr=$status lines=$($lines.Count) words=$words $where scale=$($script:lastOcrScale) ms=$($sw.ElapsedMilliseconds)"
+        }
+        'findtext' {
+            if ($rest.Count -lt 2) { throw 'Give a window and the text, for example: findtext Notepad "Save As" --click' }
+            $click = $rest -contains '--click'
+            $onScreen = $rest[0] -eq '--screen'
+            $words = @($rest[1..($rest.Count - 1)] | Where-Object { $_ -ne '--click' })
+            $needle = ($words -join ' ')
+            if ($onScreen) {
+                $lines = Get-OcrScreen
+                $hit = Find-TextInLines -Lines $lines -Needle $needle
+                if (-not $hit) { throw "Text '$needle' was not found on the screen." }
+                if (-not $click) {
+                    return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) on=screen"
+                }
+                if (-not [WindowCtl.Ctrl]::ClickScreen($hit.X, $hit.Y)) {
+                    return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=failed"
+                }
+                return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=ok cursor=$([WindowCtl.Ctrl]::CursorPosition())"
+            }
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $lines = Get-OcrWords -Hwnd $w.Hwnd
+            $hit = Find-TextInLines -Lines $lines -Needle $needle
+            if (-not $hit) { throw "Text '$needle' was not found in that window." }
+            if (-not $click) {
+                return "found='$($hit.Text)' at=$($hit.X),$($hit.Y)"
+            }
+            [void][WindowCtl.Ctrl]::Focus($w.Hwnd)
+            Start-Sleep -Milliseconds 150
+            if (-not [WindowCtl.Ctrl]::ClickScreen($hit.X, $hit.Y)) {
+                return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=failed"
+            }
+            return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=ok cursor=$([WindowCtl.Ctrl]::CursorPosition())"
+        }
+        'run' {
+            $what = ($rest -join ' ')
+            if (-not $what) { throw 'Give a program, file or web address to start.' }
+            $p = Start-Process $what -PassThru
+            return "run=ok pid=$($p.Id) $what"
+        }
+        'clip-get' {
+            Add-Type -AssemblyName System.Windows.Forms
+            return [System.Windows.Forms.Clipboard]::GetText()
+        }
+        'clip-set' {
+            Add-Type -AssemblyName System.Windows.Forms
+            $text = ($rest -join ' ')
+            [System.Windows.Forms.Clipboard]::SetText($text)
+            $back = [System.Windows.Forms.Clipboard]::GetText()
+            $status = if ($back -eq $text) { 'ok' } else { 'differs' }
+            return "clip-set=$status chars=$($text.Length)"
+        }
+        'uia' {
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $max = 60
+            for ($i = 1; $i -lt $rest.Count; $i++) { if ($rest[$i] -eq '--max') { $i++; $max = [int]$rest[$i] } }
+            $rows = Get-UiaRows -Hwnd $w.Hwnd -Max $max
+            foreach ($r in $rows) { Write-Output $r }
+            return "uia count=$($rows.Count) 0x$($w.Hwnd.ToString('X'))"
+        }
+        'uia-text' {
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $text = Get-UiaText -Hwnd $w.Hwnd
+            if ($text) { Write-Output $text }
+            return "uia-text chars=$($text.Length)"
+        }
+        'uia-click' {
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $name = ($rest[1..($rest.Count - 1)] -join ' ')
+            $hit = Find-UiaElement -Hwnd $w.Hwnd -Name $name
+            if (-not $hit) { throw "No control named '$name' in that window." }
+            if (-not (Invoke-UiaElement -Element $hit)) {
+                return "uia-click=failed name=$($hit.Current.Name)"
+            }
+            return "uia-click=invoked name=$($hit.Current.Name) type=$($hit.Current.ControlType.ProgrammaticName)"
+        }
+        'uia-set' {
+            if ($rest.Count -lt 3) { throw 'Give a window, a control name and a value.' }
+            $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            $name = $rest[1]
+            $value = ($rest[2..($rest.Count - 1)] -join ' ')
+            $hit = Find-UiaElement -Hwnd $w.Hwnd -Name $name
+            if (-not $hit) { throw "No control named '$name' in that window." }
+            $pattern = $null
+            if (-not $hit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+                throw "Control '$name' does not accept text."
+            }
+            $pattern.SetValue($value)
+            $back = ''
+            try { $back = $pattern.Current.Value } catch { }
+            $status = if ($back -eq $value) { 'ok' } else { 'differs' }
+            return "uia-set=$status name=$($hit.Current.Name) chars=$($value.Length)"
+        }
+        default {
+            throw "Unknown verb '$verb'. Use: list, active, find, focus, type, keys, click, rect, move, state, close, shot, wait, see, look, lookwin, findword, clickword, findwordwin, clickwordwin, ocr, findtext, run, clip-get, clip-set, uia, uia-text, uia-click, uia-set."
+        }
+    }
+}
+
+$argv = @()
+foreach ($a in $Rest) { $argv += [string]$a }
+
+if ($argv.Count -gt 0 -and $argv[0] -eq '--batch') {
+    if ($argv.Count -lt 2) { throw 'Give a file path after --batch.' }
+    $file = $argv[1]
+    if ($file -eq '-') { throw 'Pipe input is not read by Windows PowerShell here. Write the commands to a file and pass its path.' }
+    $lines = [System.IO.File]::ReadAllLines($file)
+    $n = 0
+    foreach ($line in $lines) {
+        $t = $line.Trim()
+        if ($t.Length -eq 0) { continue }
+        if ($t.StartsWith('#')) { continue }
+        $n++
+        Write-Output ("[" + $n + "] " + (Invoke-Verb -ArgList (Split-ArgLine -Line $t)))
+    }
+    return
+}
+
+Write-Output (Invoke-Verb -ArgList $argv)
