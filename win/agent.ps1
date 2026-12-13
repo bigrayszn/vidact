@@ -77,9 +77,14 @@ function Start-Session {
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
   $script:Session = [System.Diagnostics.Process]::Start($psi)
-  # Skip the banner and any start-up text.
+  # Skip the banner and any start-up text, but never wait forever.
+  $deadline = (Get-Date).AddSeconds(30)
   while ($true) {
-    $l = $script:Session.StandardOutput.ReadLine()
+    $left = [int]($deadline - (Get-Date)).TotalMilliseconds
+    if ($left -le 0) { Stop-Session; throw 'win.ps1 session did not start' }
+    $t = $script:Session.StandardOutput.ReadLineAsync()
+    if (-not $t.Wait($left)) { Stop-Session; throw 'win.ps1 session did not start' }
+    $l = $t.Result
     if ($null -eq $l -or $l -eq '__READY__') { break }
   }
 }
@@ -100,8 +105,22 @@ function Invoke-Win([string[]]$VerbArgs, [int]$TimeoutMs = 60000) {
   $script:Session.StandardInput.WriteLine($line)
   $script:Session.StandardInput.Flush()
   $out = New-Object System.Collections.Generic.List[string]
+  $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
   while ($true) {
-    $l = $script:Session.StandardOutput.ReadLine()
+    $left = [int]($deadline - (Get-Date)).TotalMilliseconds
+    if ($left -le 0) {
+      # UI Automation can block forever on a window that stopped pumping
+      # messages. Kill that session and report the verb as failed; a job must
+      # never hang on one window.
+      Stop-Session
+      return @{ ok = $false; out = ''; err = "timed out after $([int]($TimeoutMs / 1000))s" }
+    }
+    $t = $script:Session.StandardOutput.ReadLineAsync()
+    if (-not $t.Wait($left)) {
+      Stop-Session
+      return @{ ok = $false; out = ''; err = "timed out after $([int]($TimeoutMs / 1000))s" }
+    }
+    $l = $t.Result
     if ($null -eq $l) { break }
     if ($l -eq '__END__') { break }
     $out.Add($l)
@@ -210,7 +229,7 @@ function Get-LaunchedWindow([int]$procId, [int]$TimeoutMs = 8000) {
   return $null
 }
 
-function Get-ScreenContext([string]$title, [string]$hwnd = '', [int]$MaxLines = 45) {
+function Get-ScreenContext([string]$title, [string]$hwnd = '', [int]$MaxLines = 60) {
   $r = if ($hwnd -or $title) { Invoke-SeeWindow $title $hwnd } else { Invoke-Win @('see', '--screen') 30000 }
   if (-not $r.ok) { return "SCREEN: (unavailable: $($r.err))" }
   $lines = @($r.out -split "`r?`n")
@@ -453,6 +472,8 @@ repeat 'window' for the same title; act next (type/keys/click/uia), then verify.
 Never leave the field your action needs empty. If an action returns screen text
 for the wrong window, use 'window' again with the exact title from the task.
 type adds text at the cursor. Do not type the same text twice.
+When the task gives exact text to type, copy it character for character. Never
+"correct" a version number, name or filename from memory.
 find and click look in the working window when one is set.
 Finish: set done=true and put ONE short verified result sentence in answer.
 Keep thought short (at most 15 words). Never copy the screen into thought or answer.
@@ -511,6 +532,12 @@ function Invoke-AgentWorker([string]$id) {
     $noneNoAnswer = 0
     for ($step = 1; $step -le $maxSteps; $step++) {
       $screen = Get-ScreenContext $title $workHwnd
+      if ($workHwnd -and $screen -like 'SCREEN: (unavailable*') {
+        # The working window was closed or replaced. Forget the dead handle and
+        # look at the desktop instead of repeating an impossible read.
+        $workHwnd = ''; $title = ''
+        $screen = Get-ScreenContext '' ''
+      }
       $active = Get-ActiveTitle
       $activeLine = if ($active) { "ACTIVE WINDOW: $active`n`n" } else { '' }
       $ctx = "TASK: $($meta.task)`n`n$activeLine" + "SCREEN:`n$screen`n`nRECENT ACTIONS:`n" + (($history | Select-Object -Last 5) -join "`n")
@@ -653,7 +680,13 @@ function Invoke-AgentWorker([string]$id) {
       }
       $res = if ($r.ok) { $r.out } else { 'ERR: ' + $r.err }
       $argtxt = (@($d.word, $d.text, $d.key, $d.title) | Where-Object { $_ }) -join ' '
-      [void]$history.Add(("- {0} {1} => {2}" -f $d.action, $argtxt, ($res -replace "`r?`n", ' ')))
+      # The fresh screen is already in the next turn's context. Keeping whole
+      # screen dumps in the history only bloats the prompt and slows the model,
+      # so store the first line of a read and a short result for everything else.
+      $histRes = $res
+      if ($d.action -in @('see','window','uia-text')) { $histRes = ($res -split "`r?`n")[0] }
+      if ($histRes.Length -gt 240) { $histRes = $histRes.Substring(0, 240) + '...' }
+      [void]$history.Add(("- {0} {1} => {2}" -f $d.action, $argtxt, ($histRes -replace "`r?`n", ' ')))
       & $log ("    -> {0}" -f (($res -replace "`r?`n", ' ')))
       if ($d.action -eq 'type' -and $r.ok -and $r.out -match 'verified=yes') {
         $lastTypedText = [string]$d.text

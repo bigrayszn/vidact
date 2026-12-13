@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.4.8 — 2026-12-13
+
+**No hangs, less context, and a real readback.**
+
+### Fixed
+- A verb could hang the whole job forever: `Invoke-Win` read the session's
+  output with no deadline, and UI Automation can block on a window that stopped
+  pumping messages. Every verb now has a deadline; on expiry the session is
+  killed and the action returns `timed out after Ns` instead of wedging the job.
+  Session start has the same guard.
+- If the working window is closed or replaced, its dead handle is dropped and
+  the next look reads the desktop instead of repeating an impossible read.
+- History entries stored whole screen dumps, inflating every prompt. A read now
+  contributes one line and every entry is capped at 240 characters; the current
+  screen is already fresh in context.
+- The per-turn screen cap went from 45 to 60 lines, so content lower on the
+  screen is not silently cut.
+
+### Changed
+- The system prompt tells the model to copy exact text character for character
+  and never "correct" a version, name or filename from memory.
+
+### Verified
+- Background Notepad task: done in 4 steps, with a real `see` readback of the
+  bound handle showing the typed line and a `*… - Notepad` title.
+- Read-only task: done in 1 step from the ACTIVE WINDOW line.
+
+---
+
 ## 1.4.7 — 2026-12-13
 
 **Input lands in the window you read — proven with Notepad.**
