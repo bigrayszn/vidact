@@ -159,6 +159,8 @@ agent.ps1 _worker <id>            (internal)
 - `--bg` — hidden worker; input via `--bg`, windows never focus.
 - `--parallel` with `sub` — start every subagent at once, each its own job.
 - `models` lists both servers and each Kilo model's `loaded`/`unloaded` state.
+- No `--model` and no `VIDACT_MODEL`: pick the fastest reachable model — a Kilo
+  4B when the router runs, else a loaded Kilo model, else the Ollama 8B.
 - `check --engine kilo` drives every Kilo model in turn; without `--model` it
   enumerates the router's model list instead of Ollama's tags.
 

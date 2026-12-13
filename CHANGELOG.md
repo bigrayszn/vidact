@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.4.3 — 2026-12-13
+
+**Fastest model by default, and the 8B measured through Kilo.**
+
+### Added
+- With no `--model` and no `VIDACT_MODEL`, the agent now picks the fastest
+  model already reachable: a Kilo 4B if the router is up, otherwise a loaded
+  Kilo model, otherwise the Ollama 8B. No per-task setup, no flag to remember.
+
+### Verified
+- Kilo router, tuned preset: 4B **59.8–62 tok/s**, 8B **38.9 tok/s** (both fit
+  on the 8 GB card with the preset; `37/37` layers on GPU).
+- Default resolution tested end to end: `agent.ps1 run "…"` with no flags chose
+  `engine=kilo model=qwen3-abliterated-4b-318285` on its own.
+
+### Fixed
+- OpenCode agent prompts pointed at `C:\Users\offic\.agents\win\win.ps1`; they
+  now point at the repo's `win\win.ps1`, the single source of truth.
+
+---
+
 ## 1.4.2 — 2026-12-13
 
 **One agent loop, two local engines — Kilo or Ollama, your choice per task.**

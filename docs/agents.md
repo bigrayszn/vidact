@@ -156,11 +156,13 @@ and marks the job stopped.
 
 ## Model and toolkit
 
-- Model defaults to `huihui_ai/qwen3-abliterated:8b`. Override with
-  `--model`, `VIDACT_MODEL`, or `VIDACT_ENGINE` for the engine. With the
-  Ollama engine the model is kept resident (`keep_alive = -1`) so turns stay
-  fast; with Kilo it is loaded once through the router and stays resident
-  until Kilo or the tuner unloads it.
+- Model defaults to the fastest thing already running: if Kilo's router is up
+  it picks a 4B (else a loaded model, else the first one), otherwise it falls
+  back to `huihui_ai/qwen3-abliterated:8b`. Override with `--model`,
+  `VIDACT_MODEL`, or `VIDACT_ENGINE` for the engine. With the Ollama engine
+  the model is kept resident (`keep_alive = -1`) so turns stay fast; with Kilo
+  it is loaded once through the router and stays resident until Kilo or the
+  tuner unloads it.
 - The toolkit defaults to `win.ps1` next to `agent.ps1`. Override with
   `VIDACT_PS1`.
 - Ollama endpoint defaults to `http://127.0.0.1:11434`; override with

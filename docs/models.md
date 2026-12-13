@@ -378,7 +378,8 @@ Same model, same prompt, only the preset changed:
 |---|---|---|
 | Qwen3 4B, Kilo default (no preset) | 40 960 | 12.0 tok/s |
 | Qwen3 4B, tuned preset | 16 384 | **61.0 tok/s** |
-| Qwen3 8B, tuned preset | 8 192 | **27.6 tok/s** |
+| Qwen3 8B, tuned preset (Kilo) | 8 192 | **38.9 tok/s** |
+| Qwen3 8B, standalone bench | 8 192 | 27.6 tok/s (batch 1024) |
 
 The tuned child process showed exactly what the preset asked for:
 

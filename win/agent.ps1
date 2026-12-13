@@ -26,8 +26,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Off
 $script:WinPs1 = if ($env:VIDACT_PS1) { $env:VIDACT_PS1 } else { Join-Path $PSScriptRoot 'win.ps1' }
 $script:JobsRoot = Join-Path $env:LOCALAPPDATA 'Vidact\jobs'
-$script:DefaultModel = if ($env:VIDACT_MODEL) { $env:VIDACT_MODEL } else { 'huihui_ai/qwen3-abliterated:8b' }
-$script:Ollama = if ($env:OLLAMA_HOST) { $env:OLLAMA_HOST.TrimEnd('/') } else { 'http://127.0.0.1:11434' }
+$script:DefaultModel = if ($env:VIDACT_MODEL) { $env:VIDACT_MODEL } else { 'huihui_ai/qwen3-abliterated:8b' }$script:Ollama = if ($env:OLLAMA_HOST) { $env:OLLAMA_HOST.TrimEnd('/') } else { 'http://127.0.0.1:11434' }
 $script:DefaultEngine = if ($env:VIDACT_ENGINE) { $env:VIDACT_ENGINE } else { 'auto' }
 $script:KiloRuntime = Join-Path $env:APPDATA 'Kilo Desktop\plugins\kilo.local-inference\runtime'
 
@@ -188,6 +187,26 @@ function Resolve-Engine([string]$engine, [string]$model) {
   if ($model -match ':' -or $model -match '/') { return 'ollama' }
   if (Get-KiloEndpoint) { return 'kilo' }
   return 'ollama'
+}
+
+function Get-DefaultModel {
+  # No per-task setup: if the user named nothing, use the fastest model already
+  # reachable. Kilo's own server is preferred because its preset keeps the whole
+  # model on the GPU; a 4B is picked before an 8B so it stays fast.
+  if ($env:VIDACT_MODEL) { return $env:VIDACT_MODEL }
+  $ep = Get-KiloEndpoint
+  if ($ep) {
+    try {
+      $list = @((Invoke-RestMethod "$($ep.base)/v1/models" -Headers $ep.hdr -TimeoutSec 5).data)
+      if ($list.Count) {
+        $pick = @($list | Where-Object { $_.id -match '4b' })[0]
+        if (-not $pick) { $pick = @($list | Where-Object { $_.status.value -eq 'loaded' })[0] }
+        if (-not $pick) { $pick = $list[0] }
+        if ($pick) { return [string]$pick.id }
+      }
+    } catch { }
+  }
+  return $script:DefaultModel
 }
 
 function Repair-Text([string]$s) {
@@ -365,7 +384,7 @@ function Invoke-AgentWorker([string]$id) {
   $code = 0
   try {
     & $log "[$id] task: $($meta.task)"
-    $model = if ($meta.model) { $meta.model } else { $script:DefaultModel }
+    $model = if ($meta.model) { $meta.model } else { Get-DefaultModel }
     $engine = Resolve-Engine $(if ($meta.engine) { [string]$meta.engine } else { $script:DefaultEngine }) $model
     $maxSteps = if ($meta.maxSteps) { [int]$meta.maxSteps } else { 12 }
     & $log "[$id] engine=$engine model=$model max-steps=$maxSteps"

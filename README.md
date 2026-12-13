@@ -1,6 +1,6 @@
 # Vidact
 
-**Version 1.4.2** · [CHANGELOG.md](CHANGELOG.md)
+**Version 1.4.3** · [CHANGELOG.md](CHANGELOG.md)
 
 **Eyes and hands for any Windows app.** See what a window shows, read it, click
 it, type into it, and let background agents do long jobs without taking over
@@ -212,7 +212,7 @@ Measured on an RTX 4070 Laptop (8 GB), same model, same prompt:
 | Model | Context | Before | After |
 |---|---|---|---|
 | Qwen3 4B | 16 384 | 12 tok/s | **61 tok/s** |
-| Qwen3 8B | 8 192 | — | **27 tok/s** (37/37 layers on GPU) |
+| Qwen3 8B | 8 192 | - | **39 tok/s** (37/37 layers on GPU) |
 
 Apply it, and verify, with one command:
 
@@ -238,8 +238,10 @@ Ollama's blob costs no extra disk. Loading is on demand through
 
 * Windows 10 or 11.
 * Windows PowerShell 5.1 (already on Windows).
-* For agents only: a local model server at `127.0.0.1:11434` (Ollama), and one
-  model that can follow a JSON schema. Set `VIDACT_MODEL` to choose it.
+* For agents only: a local model server — Kilo Desktop's bundled llama.cpp
+  router (preferred, fastest) or Ollama at `127.0.0.1:11434` — and one model
+  that can follow a JSON schema. With neither model nor engine named, Vidact
+  picks the fastest one already running.
 * Optional: Node.js, for the browser tools in `mcp-call.py`.
 
 No admin rights are needed for any verb. `elevate` is optional and asks once.
