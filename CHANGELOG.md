@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.4.9 — 2026-12-13
+
+**The `keys` verb no longer rejects a window it just focused.**
+
+### Fixed
+- `keys` read the focused control before bringing the window to the
+  foreground, so a background window could report
+  `reason=no_focus_control` even though the focus calls right after it
+  worked. The focus is now re-read after the foreground switch and
+  retried while it settles.
+
+### Verified
+- Self-test: 19/19 checks pass, including `type, verify, save and close`
+  and the foreground jobs check that previously failed on this path.
+
+---
+
 ## 1.4.8 — 2026-12-13
 
 **No hangs, less context, and a real readback.**

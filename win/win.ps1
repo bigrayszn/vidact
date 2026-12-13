@@ -940,6 +940,16 @@ function Invoke-Verb {
                     $name = if ($who) { "'$($who.Title)'" } else { 'none' }
                     return "keys=failed $hex keys=$keys reason=not_foreground focus=$name"
                 }
+                # The focus value read before the loop is stale when the window
+                # was in the background, and focus can lag the foreground
+                # switch. Re-read it now, refocusing while it settles.
+                for ($try = 1; $try -le 5; $try++) {
+                    $focus = [WindowCtl.Ctrl]::FocusedWindow($w.Hwnd)
+                    if ($focus -ne 0) { break }
+                    Start-Sleep -Milliseconds 200
+                    [void][WindowCtl.Ctrl]::Focus($w.Hwnd)
+                    Start-Sleep -Milliseconds 200
+                }
                 if ($focus -eq 0) {
                     return "keys=failed $hex keys=$keys reason=no_focus_control (this window turned input off)"
                 }

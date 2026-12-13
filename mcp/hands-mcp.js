@@ -890,7 +890,7 @@ async function handle(msg) {
     return reply(id, {
       protocolVersion: (params && params.protocolVersion) || "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "vidact", version: "1.4.4" }
+      serverInfo: { name: "vidact", version: "1.4.9" }
     });
   }
   if (method === "notifications/initialized" || method === "initialized") return;
