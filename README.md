@@ -166,18 +166,21 @@ No admin rights are needed for any verb. `elevate` is optional and asks once.
 ## Install
 
 ```powershell
-git clone https://github.com/<you>/vidact.git
+git clone https://github.com/bigrayszn/vidact.git
 cd vidact
 # nothing to build: the C# helper compiles itself on first use
-powershell -NoProfile -ExecutionPolicy Bypass -File selftest.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File win\selftest.ps1
 ```
 
 Test the eyes and hands on real windows:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File app-demo.ps1 -What explorer
-powershell -NoProfile -ExecutionPolicy Bypass -File app-demo.ps1 -What notepad
+powershell -NoProfile -ExecutionPolicy Bypass -File win\app-demo.ps1 -What explorer
+powershell -NoProfile -ExecutionPolicy Bypass -File win\app-demo.ps1 -What notepad
 ```
+
+The verbs live in `win\win.ps1`. Run it from the `win` folder, or add that
+folder to your `PATH`, then the examples below work as written.
 
 ## Files
 
