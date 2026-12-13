@@ -113,7 +113,13 @@ Check 'window screenshot is written' {
 Check 'eyes: OCR reads text from a window' {
     $hwnd = Start-TestApp -Name (New-Title 'wh-ocr')
     if (-not $hwnd) { return $false }
-    $out = (W ocr "hwnd:$hwnd") -join "`n"
+    # The window can be found before its label is painted: retry for up to 10 s.
+    $out = ''
+    for ($i = 0; $i -lt 5; $i++) {
+        $out = (W ocr "hwnd:$hwnd") -join "`n"
+        if ($out -match 'PRESS ME') { break }
+        Start-Sleep -Seconds 2
+    }
     Write-Host ('    ' + (($out -split "`n") -join ' / '))
     $out -match 'PRESS ME'
 }
