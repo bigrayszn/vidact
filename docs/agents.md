@@ -1,0 +1,114 @@
+# Vidact agents, subagents and background jobs
+
+Vidact can run **agents** — a local model loop that looks at the screen and
+acts through the same proven verbs — and it can run them **in the foreground
+or in the background**. A background agent runs in its own hidden process with
+its own job id, log and result, so it does not steal focus or interrupt what
+you are doing. You choose the mode per task.
+
+Runner: `win/agent.ps1`.
+
+## The loop
+
+Each turn the agent:
+
+1. **Looks** — OCR of the whole screen (`look`) or one window (`lookwin`),
+   every line prefixed with the screen pixel `[x,y]` of its first word.
+2. **Decides one action** — the model is schema-locked to a fixed verb list
+   (`findword`, `clickword`, `type`, `keys`, `wait`, `uia`, `launch`,
+   `state`, `close`, ...). It cannot invent verbs or free-form pixels.
+3. **Acts** through `win.ps1`.
+4. **Looks again** and repeats until it sets `done=true` (verified) or hits
+   `--max-steps`.
+
+This is the same look → act → verify discipline a human uses, and it is why a
+small local model stays on the rails: it chooses *what* to do, the toolkit does
+*how*, and every step is checked against the real screen.
+
+## Foreground vs background
+
+| | Foreground | Background |
+|---|---|---|
+| Command | `agent.ps1 run "<task>"` | `agent.ps1 run "<task>" --bg` |
+| Output | streams in your terminal | goes to the job log |
+| Focus | may act on screen now | hidden process; no focus steal |
+| Control | Ctrl+C | `status` / `logs` / `wait` / `stop` |
+
+Background is the default choice when you want Vidact to keep working while you
+do something else. Start it, get a job id, and check on it whenever you like.
+
+## Commands
+
+```powershell
+# foreground: watch it work
+.\win\agent.ps1 run "open Notepad and type hello world"
+
+# background: hand it off, keep your focus
+.\win\agent.ps1 run "open Notepad and type hello world" --bg
+#   started 20261213-043046-2f3037 in background (pid 12345)
+
+.\win\agent.ps1 status 20261213-043046-2f3037
+.\win\agent.ps1 logs   20261213-043046-2f3037 --tail 40
+.\win\agent.ps1 wait   20261213-043046-2f3037 --timeout 300
+.\win\agent.ps1 stop   20261213-043046-2f3037
+.\win\agent.ps1 list
+```
+
+Options for `run` / `sub`:
+
+- `--bg` / `--fg` — background or foreground (default foreground).
+- `--model M` — Ollama model, e.g. `huihui_ai/qwen3-abliterated:8b`.
+- `--max-steps N` — hard cap on look→act turns (default 12).
+- `--name X` — a label for the job.
+
+## Subagents and parallel work
+
+`sub` starts one agent per task. Each is an independent job with its own
+screen context, log and result.
+
+```powershell
+# two helpers in parallel, in the background
+.\win\agent.ps1 sub "open Calculator" "open Notepad" --parallel --bg
+
+# or wait for them together in the foreground
+.\win\agent.ps1 sub "check the Downloads folder" "count open windows" --parallel
+```
+
+`--parallel --bg` returns immediately with the job ids; `--parallel` without
+`--bg` runs them concurrently and waits, printing each result.
+
+## Jobs on disk
+
+Everything a job did is auditable:
+
+```
+%LOCALAPPDATA%\Vidact\jobs\<id>\
+  meta.json     status, pid, task, steps, result, error, timestamps
+  log.txt       every look, decision, action and result
+  result.json   final {id, status, result|error, steps}
+  exit.code     the worker's own exit code
+```
+
+Nothing is hidden: no registry run keys, no services. `stop` kills the worker
+and marks the job stopped.
+
+## Model and toolkit
+
+- Model defaults to `huihui_ai/qwen3-abliterated:8b`. Override with
+  `--model` or the `VIDACT_MODEL` environment variable. The model is kept
+  resident (`keep_alive = -1`) so turns stay fast.
+- The toolkit defaults to `win.ps1` next to `agent.ps1`. Override with
+  `VIDACT_PS1`.
+- Ollama endpoint defaults to `http://127.0.0.1:11434`; override with
+  `OLLAMA_HOST`.
+
+## Why it behaves
+
+- **Schema-locked verbs.** The model's output is constrained to a JSON schema
+  whose `action` is an enum of real verbs. It cannot hallucinate `close_window`
+  or emit free-form coordinates.
+- **Screen truth every turn.** OCR text with pixel coordinates is the only
+  input, so decisions are grounded in what is actually on screen.
+- **Verified completion.** `done` is only accepted after the agent has looked
+  at the result. A wrong click shows up instantly and it re-plans.
+- **Bounded.** `--max-steps` caps runaway loops; every step is logged.

@@ -21,6 +21,9 @@ New-Item -ItemType Directory -Force -Path $Target | Out-Null
 Copy-Item (Join-Path $src 'win.ps1') $Target -Force
 Copy-Item (Join-Path $src 'WindowCtl.cs') $Target -Force
 Copy-Item (Join-Path $src 'selftest.ps1') $Target -Force
+Copy-Item (Join-Path $src 'elevated-run.ps1') $Target -Force
+Copy-Item (Join-Path $src 'elevate-setup.ps1') $Target -Force
+Copy-Item (Join-Path $src 'agent.ps1') $Target -Force
 if (Test-Path (Join-Path $src 'tests')) {
     New-Item -ItemType Directory -Force -Path (Join-Path $Target 'tests') | Out-Null
     Copy-Item (Join-Path $src 'tests\*') (Join-Path $Target 'tests') -Force

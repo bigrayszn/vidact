@@ -189,6 +189,26 @@ list_windows, focus_window, window_action, clipboard_get, clipboard_set
 
 ---
 
+## Admin windows
+
+If the target is elevated — Task Manager, an administrator terminal, an installer
+— put the word `elevate` in front of the verb:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\<you>\.agents\win\win.ps1 elevate list Taskmgr
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\<you>\.agents\win\win.ps1 elevate type 0x1A2B "hello"
+```
+
+That needs `win.ps1 elevate setup` once, run by you, with a single UAC click. A
+normal process gets `type=sent ... verified=no` and nothing happens; that is
+Windows blocking it, not a Vidact bug.
+
+Do **not** put `elevate` in a small model's prompt by default: it is a second word
+to remember, and 4B/8B models drop it. Add it only for a task that is about an
+administrator window.
+
+---
+
 ## Freebuff / Codebuff
 
 Freebuff is an Electron app with a local BYOK loop. It can run local tools, but
@@ -216,3 +236,117 @@ $hwnd = (& $w list Notepad | Select-String '^0x') -replace '\s.*',''
 
 If the model's answer disagrees with `uia-text`, the model is narrating. Tighten
 the prompt, lower `temperature` to 0.1, and prefer `sysop8` over `sysop`.
+
+---
+
+## Kilo Desktop: native GGUF, no Ollama
+
+Kilo Desktop ships its own local model server (`kilo.local-inference`), a
+bundled `llama.cpp` build. Adding a `.gguf` there gives Kilo a model it serves
+itself: no Ollama endpoint, no routing, and no second app to keep running.
+
+### Where the state lives
+
+```
+%APPDATA%\Kilo Desktop\plugins\kilo.local-inference\
+  models.json                 the model store (what Settings > Local Model Server lists)
+  runtime\models.ini          the preset the bundled llama-server is started with
+  runtime\api-key             bearer token for Kilo's own OpenAI-compatible API
+  models\                     optional copies of imported files
+```
+
+A `models.json` entry is small and explicit:
+
+```json
+{
+  "id": "qwen3-abliterated-8b-1bf41ba3",
+  "name": "qwen3-abliterated-8b",
+  "path": "C:\\Users\\offic\\KiloModels\\qwen3-abliterated-8b.gguf",
+  "available": true,
+  "addedAt": 1797132087266
+}
+```
+
+`id` must be unique; `name` is what the model picker shows.
+
+### Staging a GGUF without duplicating it
+
+Ollama keeps weights content-addressed under `~\.ollama\models\blobs`. An NTFS
+hardlink costs no extra disk and gives Kilo a stable `.gguf` path:
+
+```powershell
+$blobs = "$env:USERPROFILE\.ollama\models\blobs"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\KiloModels" | Out-Null
+New-Item -ItemType HardLink -Path "$env:USERPROFILE\KiloModels\qwen3-abliterated-8b.gguf" `
+  -Target "$blobs\sha256-6da140..." | Out-Null
+```
+
+Only real weight blobs are GGUFs. Confirm the magic bytes before importing:
+
+```powershell
+$b = [IO.File]::ReadAllBytes($path)[0..3]; -join ($b | ForEach-Object { [char]$_ })   # GGUF
+```
+
+### Adding it in Kilo
+
+Settings → **Local Model Server** → **+ Add model** → **Import** → **Local
+GGUF**, then pick the file. Kilo registers it in `models.json`, writes a preset
+into `models.ini`, and lists it with the tag *Imported GGUF*.
+
+To register one programmatically, add the entry to `models.json` and restart
+Kilo — it rereads the store at start:
+
+```powershell
+Get-Process kilo-desktop | Stop-Process -Force
+Start-Process "C:\Users\<you>\AppData\Local\KiloDesktop\app-<ver>\kilo-desktop.exe"
+```
+
+### Loading is on demand
+
+Kilo starts `llama-server` with `--no-models-autoload`, so a registered model is
+**not** resident until something asks for it. Kilo does that itself the first
+time you send a message with the model selected; there is no separate Load
+button in the UI (the row menu only offers *Remove* and *Show in File
+Explorer*). The router exposes the same operation over HTTP:
+
+```powershell
+$rt   = "$env:APPDATA\Kilo Desktop\plugins\kilo.local-inference\runtime"
+$key  = (Get-Content "$rt\api-key" -Raw).Trim()
+$port = (Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" |
+  Where-Object { $_.CommandLine -match '--models-preset' } |
+  ForEach-Object { [regex]::Match($_.CommandLine,'--port (\d+)').Groups[1].Value } |
+  Select-Object -First 1)
+$h = @{ Authorization = "Bearer $key" }
+
+(Invoke-RestMethod "http://127.0.0.1:$port/v1/models" -Headers $h).data |
+  ForEach-Object { "{0} [{1}]" -f $_.id, $_.status.value }        # loaded / unloaded
+
+Invoke-RestMethod -Method Post "http://127.0.0.1:$port/models/load" -Headers $h `
+  -ContentType 'application/json' -Body '{"model":"<id>"}'
+```
+
+That endpoint is exactly what Kilo calls, so loading through it puts the model
+in the same state as using the app. Verify with a real completion:
+
+```powershell
+Invoke-RestMethod -Method Post "http://127.0.0.1:$port/v1/chat/completions" -Headers $h `
+  -ContentType 'application/json' -Body '{"model":"<id>","messages":[{"role":"user","content":"Say READY"}],"max_tokens":64}'
+```
+
+### Sizing on a small GPU
+
+`--models-max` is what Kilo passes; the **Models kept loaded** setting decides
+how many stay resident. Two models at once is only safe if their weights plus
+their contexts fit in VRAM — an 8 GB card can hold an 8B *or* a 4B comfortably,
+not both. If loading fails while another app (Ollama, another Kilo session) is
+holding VRAM, the fix is to free it first:
+
+```powershell
+ollama ps                       # what Ollama is holding
+ollama stop <model>             # release it
+nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader
+```
+
+Kilo reports `Local inference could not start. Check the model files and try
+again.` when the start fails; the Error/Running switch in that settings page
+restarts it once memory is free.

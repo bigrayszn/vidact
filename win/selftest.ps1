@@ -179,6 +179,30 @@ Check 'safety: type refuses a bare window title' {
 }
 
 Write-Host ""
+Write-Host '--- admin helper (optional, one-time setup)'
+$elevTask = $null
+try { $elevTask = Get-ScheduledTask -TaskName 'Vidact-Elevated' -ErrorAction Stop } catch { }
+if (-not $elevTask) {
+    Write-Host '    SKIP  not set up. Run: win.ps1 elevate setup   (one UAC prompt, then admin windows can be driven)'
+    [void]$log.Add('SKIP  admin helper (not set up)')
+} else {
+    $st = (W elevate status) -join "`n"
+    Write-Host ('    ' + $st.Split("`n")[-1])
+    $run = (W elevate list) -join "`n"
+    Write-Host ('    ' + $run.Split("`n")[-1])
+    $ok = ($st -match 'elevate=on') -and ($run -match 'elevate=ok') -and
+          ($run -match 'admin=True') -and ($run -match 'integrity=High')
+    if ($ok) {
+        Write-Host '    PASS'
+        [void]$log.Add('PASS  admin helper runs at high integrity')
+    } else {
+        Write-Host '    FAIL'
+        [void]$log.Add('FAIL  admin helper runs at high integrity')
+        $script:failure++
+    }
+}
+
+Write-Host ""
 Write-Host "== summary"
 $log | ForEach-Object { Write-Host "  $_" }
 Write-Host ("  checks: {0}  failures: {1}" -f $log.Count, $failure)

@@ -542,14 +542,177 @@ function Get-ActionTarget {
     return $w
 }
 
+# ---------------------------------------------------------------------------
+# Oblast: the one-time admin helper.
+#
+# Windows will not let a normal-integrity process type into or click an elevated
+# window (UIPI). To give the agent real hands on those windows too, one scheduled
+# task ("Vidact-Elevated") runs this same toolkit at high integrity inside your
+# interactive session. It is created once with a single UAC approval, logs every
+# call, and can be removed with `elevate off`.
+# ---------------------------------------------------------------------------
+
+$script:ElevateTask = 'Vidact-Elevated'
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-ElevateDir {
+    $d = Join-Path $env:LOCALAPPDATA 'Vidact'
+    if (-not (Test-Path $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+    return $d
+}
+
+function Get-ElevateTask {
+    try { return Get-ScheduledTask -TaskName $script:ElevateTask -ErrorAction Stop } catch { return $null }
+}
+
+function Show-ElevateStatus {
+    $task = Get-ElevateTask
+    if (-not $task) { return 'elevate=off (no task; run: elevate setup)' }
+    $state = try { [string]$task.State } catch { 'unknown' }
+    $level = try { [string]$task.Principal.RunLevel } catch { 'unknown' }
+    $last = try { [string]$task.LastRunTime } catch { '' }
+    $code = try { [string]$task.LastTaskResult } catch { '' }
+    return "elevate=on task=$($script:ElevateTask) runlevel=$level state=$state last_run='$last' last_result=$code"
+}
+
+function Start-ElevateSetup {
+    $setup = Join-Path $here 'elevate-setup.ps1'
+    if (-not (Test-Path $setup)) { throw "Missing $setup" }
+    if (Test-IsAdmin) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $setup
+        if ($LASTEXITCODE -ne 0) { throw "Setup failed with exit code $LASTEXITCODE." }
+        $task = Get-ElevateTask
+        return "elevate-setup=ok task=$($script:ElevateTask) runlevel=$($task.Principal.RunLevel)"
+    }
+    Write-Output 'Approval needed once: click Yes on the Windows prompt.'
+    try {
+        $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -PassThru -Wait `
+            -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $setup)
+    } catch {
+        throw 'Approval was declined. Nothing changed. Run "elevate setup" again whenever you want it.'
+    }
+    $task = Get-ElevateTask
+    if (-not $task) { throw "Setup was cancelled or failed (exit $($p.ExitCode)). Nothing was changed." }
+    $level = try { [string]$task.Principal.RunLevel } catch { 'unknown' }
+    return "elevate-setup=ok task=$($script:ElevateTask) runlevel=$level (no more prompts)"
+}
+
+function Stop-Elevate {
+    $task = Get-ElevateTask
+    if (-not $task) { return 'elevate-off=ok (it was not set up)' }
+    $removed = $false
+    try {
+        Unregister-ScheduledTask -TaskName $script:ElevateTask -Confirm:$false -ErrorAction Stop
+        $removed = $true
+    } catch { }
+    if (-not $removed) {
+        $setup = Join-Path $here 'elevate-setup.ps1'
+        Write-Output 'Approval needed once to remove it: click Yes on the Windows prompt.'
+        try {
+            $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -PassThru -Wait `
+                -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $setup, '-Remove')
+        } catch {
+            throw 'Approval was declined, so the task is still there. Run "elevate off" again to retry.'
+        }
+        $removed = -not (Get-ElevateTask)
+    }
+    if (-not $removed) {
+        throw 'The task is still there. Run elevate-setup.ps1 -Remove from an elevated PowerShell.'
+    }
+    return 'elevate-off=ok (task removed; nothing runs as admin any more)'
+}
+
+function Invoke-Elevated {
+    param([string[]]$ArgList, [int]$TimeoutSeconds = 120)
+
+    if ($ArgList.Count -eq 0) { throw 'Give a verb to run elevated, for example: elevate list Taskmgr' }
+
+    if (Test-IsAdmin) {
+        # Already elevated: no need to go round the task.
+        $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'win.ps1') @ArgList 2>&1 |
+            ForEach-Object { "$_" })
+        $code = $LASTEXITCODE
+        foreach ($l in $out) { Write-Output $l }
+        if ($code -ne 0) {
+            $last = if ($out.Count) { $out[-1] } else { '' }
+            throw "elevate failed (already admin) verb=$($ArgList[0]) code=$code $last"
+        }
+        return "elevate=ok local=True admin=True verb=$($ArgList[0]) code=0"
+    }
+
+    if (-not (Get-ElevateTask)) {
+        throw "The elevated helper is not set up. Run once: powershell -NoProfile -ExecutionPolicy Bypass -File `"$here\win.ps1`" elevate setup"
+    }
+
+    $dir = Get-ElevateDir
+    $jobFile = Join-Path $dir 'job.json'
+    if (Test-Path $jobFile) {
+        $age = (Get-Date) - (Get-Item $jobFile).LastWriteTime
+        if ($age.TotalSeconds -lt 60) { throw 'Another elevated call is still running. Wait for it to finish.' }
+        Remove-Item -LiteralPath $jobFile -Force -ErrorAction SilentlyContinue
+    }
+
+    $id = [guid]::NewGuid().ToString('N')
+    $inner = @()
+    if ($ArgList.Count -gt 1) { $inner = $ArgList[1..($ArgList.Count - 1)] }
+    $job = [ordered]@{
+        id   = $id
+        verb = [string]$ArgList[0]
+        args = @($inner)
+        at   = (Get-Date).ToString('o')
+    }
+    $tmp = Join-Path $dir 'job.tmp'
+    [System.IO.File]::WriteAllText($tmp, ($job | ConvertTo-Json -Depth 5),
+        (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $jobFile -Force
+
+    $run = & schtasks.exe /Run /TN $script:ElevateTask 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Could not start the elevated task: $($run -join ' ')" }
+
+    $resultFile = Join-Path $dir ("result-" + $id + ".json")
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $res = $null
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path $resultFile) {
+            try { $res = Get-Content -Raw -Encoding UTF8 -LiteralPath $resultFile | ConvertFrom-Json } catch { $res = $null }
+            if ($res) { break }
+        }
+        Start-Sleep -Milliseconds 120
+    }
+    if (-not $res) {
+        throw "The elevated helper did not answer within $TimeoutSeconds seconds. Try: elevate status"
+    }
+    Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
+
+    $lines = @()
+    if ($res.lines) { $lines = @($res.lines | ForEach-Object { [string]$_ }) }
+    foreach ($l in $lines) { Write-Output $l }
+
+    $meta = "admin=$($res.admin) integrity=$($res.integrity) ms=$($res.ms)"
+    if ($res.error) {
+        throw "elevate failed verb=$($ArgList[0]) code=$($res.code) $meta error=$($res.error)"
+    }
+    if ([int]$res.code -ne 0) {
+        $last = if ($lines.Count) { $lines[-1] } else { '' }
+        throw "elevate failed verb=$($ArgList[0]) code=$($res.code) $meta $last"
+    }
+    return "elevate=ok verb=$($ArgList[0]) code=0 $meta"
+}
+
 function Invoke-Verb {
     param([string[]]$ArgList)
 
-                if ($ArgList.Count -eq 0) { throw 'Give a verb: list, active, find, focus, type, keys, click, rect, move, min, max, restore, close, shot, wait, run, clip-get, clip-set, uia, uia-text, uia-click, uia-set.' }
+                if ($ArgList.Count -eq 0) { throw 'Give a verb: list, active, find, focus, type, keys, click, rect, move, min, max, restore, close, shot, wait, run, clip-get, clip-set, see, look, lookwin, findword, clickword, ocr, uia, uia-text, uia-click, uia-set, elevate.' }
 
     $verb = $ArgList[0].ToLowerInvariant()
     $rest = @()
     if ($ArgList.Count -gt 1) { $rest = $ArgList[1..($ArgList.Count - 1)] }
+    $rawRest = @($rest)
 
     $first = $false
     $force = $false
@@ -961,8 +1124,21 @@ function Invoke-Verb {
             $status = if ($back -eq $value) { 'ok' } else { 'differs' }
             return "uia-set=$status name=$($hit.Current.Name) chars=$($value.Length)"
         }
+        'elevate' {
+            if ($rawRest.Count -lt 1) {
+                throw 'Usage: elevate setup | status | off | <any verb> [args...]'
+            }
+            $sub = $rawRest[0].ToLowerInvariant()
+            if ($sub -eq 'status') { return (Show-ElevateStatus) }
+            if ($sub -eq 'off' -or $sub -eq 'remove') { return (Stop-Elevate) }
+            if ($sub -eq 'setup') {
+                if ($rawRest -contains '-Remove' -or $rawRest -contains '--remove') { return (Stop-Elevate) }
+                return (Start-ElevateSetup)
+            }
+            return (Invoke-Elevated -ArgList $rawRest)
+        }
         default {
-            throw "Unknown verb '$verb'. Use: list, active, find, focus, type, keys, click, rect, move, state, close, shot, wait, see, look, lookwin, findword, clickword, findwordwin, clickwordwin, ocr, findtext, run, clip-get, clip-set, uia, uia-text, uia-click, uia-set."
+            throw "Unknown verb '$verb'. Use: list, active, find, focus, type, keys, click, rect, move, state, close, shot, wait, see, look, lookwin, findword, clickword, findwordwin, clickwordwin, ocr, findtext, run, clip-get, clip-set, uia, uia-text, uia-click, uia-set, elevate."
         }
     }
 }

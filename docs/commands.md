@@ -224,6 +224,105 @@ lookwin Notepad
 
 ---
 
+## Admin
+
+Windows will not let a normal process type into or click an elevated window.
+`elevate` runs any verb at high integrity, inside your own session, through a
+single scheduled task.
+
+```
+elevate setup     create the helper (one UAC prompt, once)
+elevate status    show whether it exists, its level, its last run
+elevate off       remove it (one UAC prompt if removal needs one)
+elevate <verb> [args...]
+```
+
+### `elevate setup`
+
+```powershell
+& $w elevate setup
+```
+
+```
+Approval needed once: click Yes on the Windows prompt.
+elevate-setup=ok task=Vidact-Elevated runlevel=Highest (no more prompts)
+```
+
+Creates the task `Vidact-Elevated`: it runs
+`powershell -File <toolkit>\elevated-run.ps1` as you, interactive logon, highest
+available level. It has no schedule; it only runs when `elevate` starts it. It
+verifies itself before returning: it runs `list` through the task and checks that
+the answer says `admin=True integrity=High`.
+
+### `elevate status`
+
+```powershell
+& $w elevate status
+```
+
+```
+elevate=on task=Vidact-Elevated runlevel=Highest state=Ready last_run='' last_result=0
+```
+
+### `elevate off`
+
+```powershell
+& $w elevate off
+```
+
+```
+elevate-off=ok (task removed; nothing runs as admin any more)
+```
+
+Removes the task. If deletion needs elevation, it asks once.
+
+### `elevate <verb> [args]`
+
+Any verb in this document. The flags of the inner verb are preserved.
+
+```powershell
+& $w elevate list Taskmgr
+& $w elevate type 0x1A2B "hello"
+& $w elevate keys 0x1A2B "^s"
+& $w elevate clickword Save
+& $w elevate uia-click 0x1A2B "End task"
+```
+
+```
+elevate=ok verb=type code=0 admin=True integrity=High ms=3308
+```
+
+The result line reports the inner verb's own result, then `elevate=ok` with the
+integrity the helper actually had. If the inner verb fails, the exit code is
+non-zero and the line starts with `elevate=failed`.
+
+What the helper refuses:
+
+| Input | Result |
+| --- | --- |
+| a verb that is not in this toolkit | `Verb 'x' is not allowed through the elevated helper.` |
+| `--batch` | `Batch mode is not allowed through the elevated helper.` |
+| `elevate` itself (recursion) | refused |
+| a call while another is in flight | `Another elevated call is still running.` |
+
+Every call is appended to `%LOCALAPPDATA%\Vidact\elevated.log`:
+
+```
+2026-12-13T03:41:07 id=9f2... user=DELL-ALIENWARE-\BiG RAY admin=True verb=type code=0 ms=3308 args=0x320F4E ELEVATED HANDS OK 123
+```
+
+### What a normal process can still do with an admin window
+
+| Operation | Normal process | Needs `elevate` |
+| --- | --- | --- |
+| `look` (desktop pixels) | yes | no |
+| `uia-text`, `uia` (read) | yes | no |
+| `lookwin` (per-window capture) | no, reports it | yes |
+| `type`, `keys`, `click` | no, reports `verified=no` | yes |
+| `close` | often blocked | yes |
+
+---
+
 ## Result vocabulary
 
 | Token | Meaning |

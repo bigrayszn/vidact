@@ -12,6 +12,12 @@ capability is a plain command and an MCP tool.
   image file, and the Windows UI Automation control tree.
 - **Hands**: keyboard, mouse, window control, clipboard, screenshots, process
   control.
+- **Agents**: run model-driven tasks in the foreground or in the background,
+  with subagents and parallel jobs, each with its own log and result and no
+  focus stealing. See [docs/agents.md](docs/agents.md).
+- **Admin when you want it**: one approval creates a single, visible, logged
+  helper, so elevated windows (Task Manager, admin terminals, installers) can be
+  read and driven too. Remove it with one command.
 - **Honest**: every action reports evidence, or says it failed. No "keys=True"
   while nothing happened.
 - **Zero dependencies** for the core: Windows PowerShell 5.1 and what ships with
@@ -24,6 +30,7 @@ clickword Save as       find that text and click it
 lookwin Notepad         read one window
 uia-click Notepad Save  click a named control
 type 0x1A2B "hello"     type into an exact window
+elevate type 0x1A2B "hello"   the same, for an administrator window
 ```
 
 ---
@@ -73,9 +80,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\win\selftest.ps1
 Expected ending:
 
 ```
-  checks: 13  failures: 0
+  checks: 14  failures: 0
   RESULT: all checks passed
 ```
+
+If the admin helper has not been set up, that one check prints `SKIP` and does not
+count as a failure; everything else still has to pass.
 
 On first run the C# helper (`WindowCtl.cs`) is compiled to `WindowCtl.dll`
 automatically. That takes a few seconds; later runs load in about 50 ms.
@@ -218,6 +228,8 @@ title substring, or a wildcard title such as `*Notepad`.
 | `wait <selector> <seconds>` | Wait for a window to appear. |
 | `run <program\|file\|url>` | Start an app, open a file, or open a URL. |
 | `clip-get` / `clip-set <text>` | Clipboard read and write. |
+| `elevate <verb> [args]` | Run any verb as administrator (see below). |
+| `elevate setup` / `elevate status` / `elevate off` | Create, inspect or remove the admin helper. |
 | `--batch <file>` | Run one command per line; `#` starts a comment. |
 
 Global flags: `--first` (take the first match), `--force` (allow a non-explicit
@@ -239,6 +251,108 @@ selector for `type`/`click`).
 
 Exit codes: `0` on success, non-zero when the verb throws (not found, refused,
 bad selector). The one-line result is the last line of stdout.
+
+---
+
+## Administrator windows (optional)
+
+Windows blocks a normal process from typing into or clicking an **elevated**
+window (Task Manager, an admin terminal, an installer). Vidact can be given a
+single helper that runs at high integrity, so those windows are no longer a blind
+spot.
+
+**Set it up once** (one UAC click, then no more prompts ever):
+
+```powershell
+& $w elevate setup
+```
+
+``` 
+elevate-setup=ok task=Vidact-Elevated runlevel=Highest (no more prompts)
+```
+
+**Use it** by putting `elevate` in front of any verb:
+
+```powershell
+& $w elevate list                     # admin=True integrity=High
+& $w elevate type 0x1A2B "hello"      # type into an admin window
+& $w elevate clickword "Save"         # click inside an admin window
+& $w elevate uia-text 0x1A2B
+```
+
+**What actually changes.** There is no such thing as "admin forever after one
+click". Admin that survives a reboot has to be something that survives a reboot,
+so Vidact creates exactly one scheduled task:
+
+| Property | Value |
+| --- | --- |
+| Name | `Vidact-Elevated` (visible in Task Scheduler) |
+| Runs as | you, interactive session only (not a service, not SYSTEM) |
+| Level | Highest available |
+| Trigger | none in practice; started on demand by `elevate` |
+| Action | `elevated-run.ps1`, which only accepts the toolkit's own verbs |
+| Audit | every call appended to `%LOCALAPPDATA%\Vidact\elevated.log` |
+| Refused | `elevate`, `--batch`, and any verb not in the toolkit |
+
+**The trade-off, stated plainly:** while that task exists, any program running as
+you can ask it to act as administrator without a prompt. That is the price of "no
+more prompts", and it is your call on your own machine. Nothing is hidden: the
+task is named, the log lists every call with a timestamp, and removal takes one
+command.
+
+**Remove it** — no admin access remains, nothing is left behind:
+
+```powershell
+& $w elevate off
+```
+
+``` 
+elevate-off=ok (task removed; nothing runs as admin any more)
+```
+
+**What works without the helper.** Reading is mostly not blocked. A normal
+process can see an admin window's pixels with `look`, and can read its text with
+`uia-text` and `uia`. What it cannot do is *act*:
+
+```
+type=sent 0x320F4E chars=12 verified=no     # keys were refused by Windows
+```
+
+`elevate type` on the same window returns `type=ok ... verified=yes`. So the
+honest rule is: **eyes work without admin, hands on admin windows do not.**
+
+Per-window capture (`lookwin`) of an elevated window also fails from a normal
+process and says so (`Could not capture the window for OCR`). Use `elevate
+lookwin`, or plain `look`, which grabs the desktop and works either way.
+
+---
+
+## Agents, subagents and background jobs
+
+`win/agent.ps1` runs a local model in the same look → act → verify loop a person
+uses, and you choose whether it works in front of you or behind you.
+
+```powershell
+# foreground: watch every step in this terminal
+.\win\agent.ps1 run "open Notepad and type hello world"
+
+# background: hidden worker, own job id, never steals focus
+.\win\agent.ps1 run "open Notepad and type hello world" --bg
+.\win\agent.ps1 logs   <id> --tail 40
+.\win\agent.ps1 status <id>
+.\win\agent.ps1 wait   <id> --timeout 300
+.\win\agent.ps1 stop   <id>
+
+# subagents: one independent agent per task, in parallel
+.\win\agent.ps1 sub "open Calculator" "open Notepad" --parallel --bg
+```
+
+Each turn the model sees only OCR lines prefixed with the screen pixel of their
+first word, and it must answer with one action from a fixed schema (it cannot
+invent verbs or free-hand pixels). Every action goes through `win.ps1`, and the
+result is read back from the screen before the next step. Jobs live in
+`%LOCALAPPDATA%\Vidact\jobs\<id>\` with `meta.json`, `log.txt` and `result.json`,
+so nothing is hidden and everything is auditable. Details: [docs/agents.md](docs/agents.md).
 
 ---
 
@@ -343,6 +457,9 @@ More detail: [docs/how-it-works.md](docs/how-it-works.md).
 - The self-test uses its own windows only, never your Notepad or browser.
 - `click` without `--cursor` posts the click to the window; with `--cursor` it
   moves the real mouse and clicks.
+- The admin helper is one named scheduled task, it logs every call, and
+  `elevate off` removes it completely. It is opt-in; nothing is elevated until
+  you run `elevate setup`.
 - Everything runs locally. There is no network call in the toolkit.
 
 ---
@@ -365,6 +482,16 @@ using. Bring the target forward with `focus`, or run when the desktop is idle.
 The key reached the window and nothing visible changed. Some keys (arrows, Tab,
 Ctrl+S on an already-saved file) behave this way. Verify with `uia-text`.
 
+**An administrator window ignores `type` and `click`.**
+That is Windows (UIPI), not Vidact. A normal process is refused input and says
+`type=sent ... verified=no`. Run `elevate setup` once, then put `elevate` in
+front of the verb: `elevate type 0x1A2B "hello"`.
+
+**`lookwin` says "Could not capture the window for OCR".**
+If the window is elevated, a normal process cannot capture it per-window. Use
+`elevate lookwin <window>`, or plain `look`, which captures the desktop and works
+either way.
+
 **The DLL will not rebuild.**
 Close other processes using it, delete `win/WindowCtl.dll`, run any verb.
 
@@ -375,9 +502,12 @@ Close other processes using it, delete `win/WindowCtl.dll`, run any verb.
 ```
 Vidact/
   win/
-    win.ps1          the CLI (29 verbs)
+    win.ps1          the CLI (30 verbs)
     WindowCtl.cs     Win32 + UI Automation library, compiled once
-    selftest.ps1     13-check proof, uses its own windows
+    selftest.ps1     the proof, uses its own windows
+    elevated-run.ps1 the elevated half, run by the scheduled task
+    elevate-setup.ps1 create or remove that task (one UAC prompt)
+    agent.ps1        agents, subagents, foreground/background jobs
     tests/           test windows used by the self-test
   mcp/
     hands-mcp.js     23 MCP tools, dependency free

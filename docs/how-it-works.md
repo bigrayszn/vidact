@@ -174,6 +174,56 @@ models is the CLI through `bash`. See [models.md](models.md).
 
 ---
 
+## Elevated windows
+
+Windows enforces User Interface Privilege Isolation (UIPI): a
+medium-integrity process cannot send input to a high-integrity window. The
+injected input is dropped, and `SendInput` still returns success — which is
+exactly the kind of lie this project refuses to tell, so `type` verifies the
+result and prints `verified=no`.
+
+Reading is only partly restricted:
+
+| Path | Blocked by UIPI? |
+| --- | --- |
+| `look` — `CopyFromScreen` on the desktop | No. Pixels are pixels. |
+| `lookwin` — `PrintWindow` of that window | Yes. `WM_PRINT` is a cross-process message. |
+| `uia-text`, `uia` — UI Automation reads | No. UIA has its own brokered channel. |
+| `type`, `keys`, `click` — `SendInput`/posted messages | Yes. |
+
+So a model can always *see* an admin window and describe it, but the hands need
+the helper.
+
+`elevate setup` creates one scheduled task, `Vidact-Elevated`:
+
+- **Principal**: the current user, `LogonType Interactive`, `RunLevel Highest`.
+  Interactive is deliberate: a task in session 0 has no desktop, so it could not
+  send input to real windows.
+- **Trigger**: one far-future `Once` trigger that is never used. The task is
+  started on demand with `schtasks /Run`.
+- **Action**: `powershell -File elevated-run.ps1`, hidden window.
+- **Contract**: it reads `%LOCALAPPDATA%\Vidact\job.json`, accepts one whitelisted
+  verb, runs it as a child `win.ps1`, and writes
+  `result-<id>.json`. It refuses its own verb, `--batch`, and anything not in the
+  toolkit.
+- **Audit**: every call is appended to `elevated.log` before the result is
+  returned.
+
+`win.ps1 elevate` writes the job, starts the task, and polls for the matching
+result file (never a shared "last result", so two calls cannot cross). If no
+result arrives within the timeout, it fails instead of hanging.
+
+### A bug this caught
+
+The first version trusted `Start-Process -PassThru`'s `ExitCode`. In Windows
+PowerShell 5.1 that property comes back empty for a redirected child, so every
+failure was reported as `code=0` and the last line of stdout was mis-filed as an
+error. The child now writes its own exit code to a file, and the parent reads
+that. The test that caught it was simple: run a verb with a selector that cannot
+match and assert `code=1`.
+
+---
+
 ## Bugs this design fixes
 
 1. **Scan-code-only key injection.** Ctrl+S reported success and did nothing in
