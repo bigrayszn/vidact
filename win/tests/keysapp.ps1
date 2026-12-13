@@ -43,6 +43,8 @@ if ($Mode -eq 'active') {
 
     $form.KeyPreview = $true
     $form.Add_KeyDown({
+        Add-Content -LiteralPath $Log -Value ('key ' + $_.KeyCode + ' ctrl=' + $_.Control)
+        $label.Text = 'saw ' + $_.KeyCode
         if (-not $_.Control) { return }
         $key = $_.KeyCode.ToString()
         Add-Content -LiteralPath $Log -Value "ctrl+$key"

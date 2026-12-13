@@ -6,6 +6,8 @@
  */
 
 const { spawn } = require("child_process");
+const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 // The PC toolkit holds the proven OCR and UI Automation code. The eyes tools
@@ -132,14 +134,17 @@ const fail = (s) => ({ content: [txt(String(s))], isError: true });
 // in a hidden background worker, so a model can hand off a whole task and keep
 // talking. Path is resolved next to this file; override with VIDACT_AGENT.
 const AGENTPS1 = process.env.VIDACT_AGENT || path.resolve(__dirname, "..", "win", "agent.ps1");
+// jobs.ps1 is the deterministic counterpart: an exact JSON program of verb
+// steps (no model), foreground or hidden-background, with subagents.
+const JOBSPS1 = process.env.VIDACT_JOBS || path.resolve(__dirname, "..", "win", "jobs.ps1");
 
-function agent(args, timeoutMs = 900000) {
+function agent(args, timeoutMs = 900000, file = AGENTPS1) {
   return new Promise((resolve) => {
     let out = "", err = "", done = false;
     let child;
     try {
       child = spawn("powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", AGENTPS1, ...args],
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file, ...args],
         { windowsHide: true });
     } catch (e) {
       return resolve({ ok: false, text: "", err: String(e && e.message || e) });
@@ -167,6 +172,19 @@ function agent(args, timeoutMs = 900000) {
 function agentText(r) {
   const body = [r.text, r.err].filter(Boolean).join("\n").trim();
   return r.ok ? { content: [txt(body || "ok")] } : fail(body || "agent failed");
+}
+
+// jobs.ps1 writes each job under %TEMP%\vidact-jobs\<jobid>\result.json.
+function readJobResult(job) {
+  try {
+    const p = path.join(os.tmpdir(), "vidact-jobs", job, "result.json");
+    return JSON.parse(fs.readFileSync(p, "utf8").replace(/^﻿/, ""));
+  } catch { return null; }
+}
+
+function parseJobId(text) {
+  const m = String(text || "").match(/job=([A-Za-z0-9-]+)/);
+  return m ? m[1] : null;
 }
 
 // ---------------------------------------------------------------------- tools
@@ -734,6 +752,97 @@ if (-not $w) { Json @{ found=$false } } else {
     async run() {
       return agentText(await agent(["models"], 120000));
     }
+  },
+
+  // ---------------------------------------------------------- verb-step jobs
+  // jobs.ps1 (deterministic, no model): run an exact JSON program of win.ps1
+  // verb steps. Background mode runs hidden; its input steps use --bg and
+  // never take focus. Results are per-step verified evidence.
+  job_run: {
+    description: "Run a deterministic verb-step job (win/jobs.ps1): an exact JSON program of win.ps1 verbs, no model involved. tasks: {name?, mode?, steps:[{verb,args,mode?,expect?} | {run:'see Notepad'} | {do:'wait',seconds} | {agent:{steps}} | {agents:[...],parallel:true}]} or a bare steps array. mode 'foreground' blocks and uses focus/cursor verbs; 'background' (default) returns a job id immediately, runs hidden, and its steps post input with --bg without stealing focus. With wait:true in background mode, block until done and return the verified result.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tasks: { type: "object", description: "Job object with a steps array, or a JSON string of one." },
+        mode: { type: "string", enum: ["foreground", "background"], description: "Default background." },
+        wait: { type: "boolean", description: "Background only: wait for completion and return the result." },
+        timeoutSec: { type: "number", description: "Wait timeout in seconds (default 600)." }
+      },
+      required: ["tasks"]
+    },
+    async run(a) {
+      let tasks = a.tasks;
+      if (typeof tasks === "string") { try { tasks = JSON.parse(tasks); } catch { return fail("tasks string is not valid JSON"); } }
+      if (Array.isArray(tasks)) tasks = { steps: tasks };
+      if (!tasks || typeof tasks !== "object" || !Array.isArray(tasks.steps)) return fail("tasks must be an object with a steps array (or an array of steps)");
+      const mode = a.mode === "foreground" ? "foreground" : "background";
+      const file = path.join(os.tmpdir(), "vidact-job-" + Date.now() + "-" + Math.random().toString(16).slice(2, 8) + ".json");
+      try { fs.writeFileSync(file, JSON.stringify(tasks), "utf8"); }
+      catch (e) { return fail("cannot write tasks file: " + e.message); }
+      if (mode === "foreground") {
+        const r = await agent(["-Tasks", file, "-Mode", "foreground"], 900000, JOBSPS1);
+        const job = parseJobId(r.text);
+        const result = job ? readJobResult(job) : null;
+        if (result) return { content: [txt(JSON.stringify(result))] };
+        return agentText(r);
+      }
+      const started = await agent(["-Tasks", file, "-Mode", "background"], 60000, JOBSPS1);
+      const job = parseJobId(started.text);
+      if (!job) return agentText(started);
+      if (a.wait) {
+        const timeoutSec = Math.max(5, Math.min(1800, Number(a.timeoutSec) || 600));
+        const w = await agent(["-Wait", job, "-TimeoutSec", String(timeoutSec)], (timeoutSec + 60) * 1000, JOBSPS1);
+        const result = readJobResult(job);
+        if (result) return { content: [txt(JSON.stringify(result))] };
+        return agentText(w);
+      }
+      return { content: [txt(JSON.stringify({ started: true, job, mode: "background", hint: "Poll with job_wait/job_status, read output with job_log, stop with job_stop." }))] };
+    }
+  },
+
+  job_status: {
+    description: "Show one verb-step job's status (jobs.ps1), or list recent jobs when job is omitted.",
+    inputSchema: { type: "object", properties: { job: { type: "string" } } },
+    async run(a) {
+      const job = String(a.job || "");
+      if (job && !/^[A-Za-z0-9-]+$/.test(job)) return fail("bad job id");
+      return agentText(await agent(job ? ["-Status", job] : ["-ListJobs"], 60000, JOBSPS1));
+    }
+  },
+
+  job_log: {
+    description: "Read the log lines of a verb-step job (progress plus per-step evidence).",
+    inputSchema: { type: "object", properties: { job: { type: "string" }, tail: { type: "number" } }, required: ["job"] },
+    async run(a) {
+      const job = String(a.job || "");
+      if (!/^[A-Za-z0-9-]+$/.test(job)) return fail("bad job id");
+      const tail = Math.max(1, Math.min(500, Number(a.tail) || 50));
+      return agentText(await agent(["-Log", job, "-Tail", String(tail)], 60000, JOBSPS1));
+    }
+  },
+
+  job_wait: {
+    description: "Wait for a verb-step job to finish and return its result JSON (per-step ok/evidence).",
+    inputSchema: { type: "object", properties: { job: { type: "string" }, timeoutSec: { type: "number" } }, required: ["job"] },
+    async run(a) {
+      const job = String(a.job || "");
+      if (!/^[A-Za-z0-9-]+$/.test(job)) return fail("bad job id");
+      const timeoutSec = Math.max(5, Math.min(1800, Number(a.timeoutSec) || 600));
+      const w = await agent(["-Wait", job, "-TimeoutSec", String(timeoutSec)], (timeoutSec + 60) * 1000, JOBSPS1);
+      const result = readJobResult(job);
+      if (result) return { content: [txt(JSON.stringify(result))] };
+      return agentText(w);
+    }
+  },
+
+  job_stop: {
+    description: "Stop a running verb-step job (kills its worker process tree).",
+    inputSchema: { type: "object", properties: { job: { type: "string" } }, required: ["job"] },
+    async run(a) {
+      const job = String(a.job || "");
+      if (!/^[A-Za-z0-9-]+$/.test(job)) return fail("bad job id");
+      return agentText(await agent(["-Stop", job], 60000, JOBSPS1));
+    }
   }
 };
 
@@ -748,7 +857,7 @@ async function handle(msg) {
     return reply(id, {
       protocolVersion: (params && params.protocolVersion) || "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "vidact", version: "1.2.0" }
+      serverInfo: { name: "vidact", version: "1.3.0" }
     });
   }
   if (method === "notifications/initialized" || method === "initialized") return;

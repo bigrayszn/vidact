@@ -26,6 +26,8 @@ A selector names a window. Accepted forms:
 
 `--first` takes the first match instead of refusing when several match.
 `--force` lets `type` and `click` accept a non-explicit selector (dangerous).
+`--bg` runs the input verbs (`type`, `keys`, `click`, `findtext`) without taking
+focus; see [Background mode](#background-mode---bg) below.
 
 ---
 
@@ -143,6 +145,9 @@ Resolve a selector to one window and print `hwnd=0x...`.
 ### `focus <selector>`
 Bring a window to the front: `focus=True 0x... title`.
 
+`focus --bg` always refuses: `focus=refused ... mode=bg
+reason=background_runs_never_take_focus`. Background runs never steal focus.
+
 ### `type <0xHWND> <text> [--delay ms]`
 Focus the window and type. Requires an exact handle. Default delay is 12 ms per
 key.
@@ -155,6 +160,9 @@ type=sent 0x1A2B4C chars=8 verified=no
 `verified=yes` means the text is readable back. `verified=no` means keys were
 sent but nothing changed: do not claim success.
 
+With `--bg` the text is posted to the window without focusing it, and the result
+carries `mode=bg`: `type=ok 0x1A2B4C chars=8 verified=yes mode=bg`.
+
 ### `keys <0xHWND> <combo>`
 Send a key combination. Syntax follows SendKeys: `^` Ctrl, `%` Alt, `+` Shift,
 `{ENTER}`, `{TAB}`, `{F4}`, and so on.
@@ -166,11 +174,16 @@ keys=failed 0x1A2B4C keys=^s reason=not_foreground focus='Chrome'
 ```
 
 Before sending, `keys` verifies that the window really holds the keyboard focus,
-that it has a focused control, and that the control belongs to it.
+that it has a focused control, and that the control belongs to it. With `--bg`
+the combo is posted to the window's own control instead, the result carries
+`mode=bg`, and success still requires evidence (a changed title/text):
+`keys=ok 0x1A2B4C keys=x mode=bg text_changed=yes`. If nothing visibly changed it
+says `keys=delivered ... effect=none`.
 
 ### `click <0xHWND> <x> <y> [--cursor]`
 Click inside a window. Without `--cursor` the click is posted to the window;
-with it the real pointer moves and clicks.
+with it the real pointer moves and clicks. `--cursor` and `--bg` together are
+refused (`reason=cursor_needs_foreground`).
 
 ```
 click=posted 0x1A2B4C at=120,40 into=0x1A2B4E
@@ -323,6 +336,65 @@ Every call is appended to `%LOCALAPPDATA%\Vidact\elevated.log`:
 
 ---
 
+## Background mode (`--bg`)
+
+Append `--bg` to an input verb to deliver input **without taking focus** and
+without moving the real cursor, so the user can keep working in another window.
+Supported by `type`, `keys`, `click` and `findtext [--click]`; results carry
+`mode=bg` (`type=ok ... verified=yes mode=bg`, `keys=ok ... mode=bg
+text_changed=yes`, `click=posted ... mode=bg`).
+
+How it works: text and keys are posted as window messages to the target window's
+own control, and clicks are resolved to the child control under the point
+(buttons also get `BM_CLICK`). Covered windows work. `focus --bg` refuses
+(`reason=background_runs_never_take_focus`), and `click --cursor --bg` is refused
+(`reason=cursor_needs_foreground`). For reading a covered window without raising
+it, use `see --behind` / `ocr --behind`. Background `agent.ps1` jobs pass `--bg`
+to their `type`/`keys`/`click` actions automatically.
+
+Background delivery is reported honestly: if a posted key changed nothing
+visible, `keys` says `keys=delivered ... effect=none` rather than `ok`.
+
+---
+
+## Verb-step jobs (`jobs.ps1`)
+
+Run a JSON list of verbs as one deterministic job (no model), foreground
+(blocking) or background (hidden worker, job id returned immediately):
+
+```powershell
+powershell -File win\jobs.ps1 -Tasks job.json -Mode foreground
+powershell -File win\jobs.ps1 -Tasks job.json -Mode background
+powershell -File win\jobs.ps1 -Wait <jobid> [-TimeoutSec 600]
+powershell -File win\jobs.ps1 -Status <jobid>        # or -ListJobs
+powershell -File win\jobs.ps1 -Log <jobid> [-Tail 50]
+powershell -File win\jobs.ps1 -Stop <jobid>
+```
+
+Job file: `{ "name": "...", "mode": "foreground|background", "steps": [...] }`
+(a bare steps array also works). Step forms:
+
+| Step | Meaning |
+| --- | --- |
+| `{ "verb": "type", "args": [...], "mode": "...", "expect": "<regex>" }` | Run `win.ps1 type ...`. `expect` is matched against the step's evidence line. |
+| `{ "run": "see Notepad" }` | Same, as one command line. |
+| `{ "do": "wait", "seconds": 2 }` | Sleep. |
+| `{ "agent": { "name": "...", "steps": [...] } }` | One subagent (its own job). |
+| `{ "agents": [...], "parallel": true }` | Start all subagents first, then wait: they run at the same time. Without `parallel` they run one after another. |
+
+A job-level `"mode"` is the default for every step; a step's `"mode"` overrides
+it. Background steps pass `--bg` to the input verbs above and `--behind` to
+`see`. Subagent depth is capped at 3. Jobs live in
+`%TEMP%\vidact-jobs\<jobid>\` (`meta.json`, `result.json`, `log.txt`); every step
+records its `ok` flag and evidence. A step is ok only on evidence: exit code 0,
+no `failed`/`refused`/`delivered`/`verified=no`/`effect=none` token, or a match
+against its `expect` regex.
+
+The MCP tools `job_run`, `job_status`, `job_log`, `job_wait` and `job_stop`
+wrap this runner (distinct from the model-driven `agent_*` tools).
+
+---
+
 ## Result vocabulary
 
 | Token | Meaning |
@@ -333,6 +405,7 @@ Every call is appended to `%LOCALAPPDATA%\Vidact\elevated.log`:
 | `failed` | The action did not happen. `reason=` says why. |
 | `outside` | A click landed where that window has no control. |
 | `blocked` | A close was refused (save prompt, modal dialog). |
+| `refused` | The verb refused on purpose. `reason=` says why (e.g. `focus --bg`). |
 | `differs` | The window did not end up in the requested state. |
 | `verified=yes` | The expected text is readable back. |
 | `verified=changed` | Something in the window changed. |
@@ -350,3 +423,4 @@ If a result is not `ok`/`verified=yes`, treat the action as **not done**.
 3. `close` reports `blocked` instead of pretending the app closed.
 4. `uia-set` reads the field back and reports `differs` if the value did not take.
 5. The self-test only touches windows it starts itself.
+6. Background (`--bg`) runs never take focus: `focus --bg` is refused outright.

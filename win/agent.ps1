@@ -189,6 +189,9 @@ function Invoke-AgentWorker([string]$id) {
     & $log "[$id] task: $($meta.task)"
     $model = if ($meta.model) { $meta.model } else { $script:DefaultModel }
     $maxSteps = if ($meta.maxSteps) { [int]$meta.maxSteps } else { 12 }
+    # Background jobs deliver type/keys/click through win.ps1 --bg (posted
+    # messages): the worker is hidden AND the target windows are never focused.
+    $bgMode = ($meta.mode -eq 'background') -or ($meta.bg -eq $true)
     $system = Get-SystemPrompt
     $history = New-Object System.Collections.ArrayList
     $title = ''
@@ -207,9 +210,9 @@ function Invoke-AgentWorker([string]$id) {
         'see'       { $r = Invoke-Win @('see', '--screen') 30000 }
         'window'    { $title = $d.title; $r = Invoke-Win @('see', $d.title) 30000 }
         'find'      { $r = Invoke-Win @('findtext', '--screen', $d.word) 30000 }
-        'click'     { $r = Invoke-Win @('findtext', '--screen', $d.word, '--click') 30000 }
-        'type'      { $r = Invoke-Win @('type', '@', $d.text) 30000 }
-        'keys'      { $r = Invoke-Win @('keys', '@', $d.key) 30000 }
+        'click'     { $a = @('findtext', '--screen', $d.word, '--click'); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
+        'type'      { $a = @('type', '@', $d.text); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
+        'keys'      { $a = @('keys', '@', $d.key); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
         'wait'      { Start-Sleep -Milliseconds ([int]$(if ($d.ms) { $d.ms } else { 500 })); $r = @{ ok = $true; out = 'waited' } }
         'uia'       { $r = Invoke-Win @('uia-click', '@', $d.word) 30000 }
         'uia-text'  { $r = Invoke-Win @('uia-text', '@') 30000 }
@@ -286,6 +289,7 @@ switch ($cmd) {
     $bg = $parsed.flags.ContainsKey('bg') -or ($parsed.flags.ContainsKey('background'))
     $model = $parsed.flags['model']; $name = $parsed.flags['name']; $ms = $parsed.flags['max-steps']
     $meta = New-Job $task $(if ($bg) { 'background' } else { 'foreground' }) '' $name
+    if ($bg) { $meta | Add-Member -NotePropertyName bg -NotePropertyValue $true -Force }
     if ($model) { $meta | Add-Member -NotePropertyName model -NotePropertyValue $model -Force }
     if ($ms) { $meta | Add-Member -NotePropertyName maxSteps -NotePropertyValue ([int]$ms) -Force }
     Write-Meta $meta
@@ -308,6 +312,7 @@ switch ($cmd) {
       $meta = New-Job $t 'subagent' '' $null
       if ($parsed.flags['model']) { $meta | Add-Member -NotePropertyName model -NotePropertyValue $parsed.flags['model'] -Force }
       if ($parsed.flags['max-steps']) { $meta | Add-Member -NotePropertyName maxSteps -NotePropertyValue ([int]$parsed.flags['max-steps']) -Force }
+      if ($bg) { $meta | Add-Member -NotePropertyName bg -NotePropertyValue $true -Force }
       Write-Meta $meta
       $ids += $meta.id
       if ($bg -or $parallel) { Start-Worker $meta.id }

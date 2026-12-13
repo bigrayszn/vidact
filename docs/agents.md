@@ -37,6 +37,14 @@ small local model stays on the rails: it chooses *what* to do, the toolkit does
 Background is the default choice when you want Vidact to keep working while you
 do something else. Start it, get a job id, and check on it whenever you like.
 
+In a background job the worker also passes `--bg` to the `type`, `keys` and
+`click` verbs, so those actions are **posted** to the target window: the window
+is never focused and the real cursor never moves. The result lines say
+`mode=bg` (for example `type=ok ... verified=yes mode=bg`), and a posted key
+that changed nothing visible is reported as `keys=delivered ... effect=none`
+instead of success. The `uia` action still uses the foreground `uia-click` verb;
+keep background tasks on text actions where you can.
+
 ## Commands
 
 ```powershell
@@ -112,3 +120,15 @@ and marks the job stopped.
 - **Verified completion.** `done` is only accepted after the agent has looked
   at the result. A wrong click shows up instantly and it re-plans.
 - **Bounded.** `--max-steps` caps runaway loops; every step is logged.
+
+## Deterministic verb-step jobs (`jobs.ps1`)
+
+For work that must run exactly as written — no model decisions — `win/jobs.ps1`
+executes a JSON program of `win.ps1` verb steps and verifies every step against
+its evidence line. Foreground blocks; background returns a job id immediately,
+runs hidden, and its `type`/`keys`/`click`/`findtext` steps post input with
+`--bg`, so the user's screen is never touched. Steps can spawn subagents, in
+parallel with `{ "agents": [...], "parallel": true }`. Jobs live in
+`%TEMP%\vidact-jobs\<id>\`; control them with `-Wait`, `-Status`, `-Log`,
+`-Stop`, `-ListJobs`, or the MCP `job_*` tools. See `docs/commands.md`
+("Verb-step jobs") for the job file format.

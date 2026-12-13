@@ -102,6 +102,14 @@ namespace WindowCtl
         [DllImport("user32.dll")]
         private static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr h, EnumProc cb, IntPtr l);
+        [DllImport("user32.dll")]
+        private static extern IntPtr ChildWindowFromPoint(IntPtr h, POINT pt);
+        [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")]
         private static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
         [DllImport("user32.dll")]
         private static extern bool SetCursorPos(int x, int y);
@@ -139,6 +147,11 @@ namespace WindowCtl
         private const uint WM_CLOSE = 0x0010;
         private const uint WM_LBUTTONDOWN = 0x0201;
         private const uint WM_LBUTTONUP = 0x0202;
+        private const uint WM_MOUSEMOVE = 0x0200;
+        private const uint WM_KEYDOWN = 0x0100;
+        private const uint WM_KEYUP = 0x0101;
+        private const uint WM_CHAR = 0x0102;
+        private const uint BM_CLICK = 0x00F5;
 
         private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
         private const uint MOUSEEVENTF_LEFTUP = 0x0004;
@@ -320,16 +333,21 @@ namespace WindowCtl
         }
 
         /// <summary>Child window that would receive a click at this client point,
-        /// or 0 when that point belongs to another app.</summary>
+        /// or 0 when the point is outside this window's client area. Uses
+        /// ChildWindowFromPoint (not WindowFromPoint) so covered windows are
+        /// reported correctly when clicked in the background.</summary>
         public static long WindowAt(long hwnd, int clientX, int clientY)
         {
             IntPtr h = new IntPtr(hwnd);
+            RECT cr;
+            if (!GetClientRect(h, out cr)) return 0;
+            if (clientX < cr.Left || clientY < cr.Top || clientX >= cr.Right || clientY >= cr.Bottom) return 0;
             POINT p = new POINT();
             p.X = clientX;
             p.Y = clientY;
-            if (!ClientToScreen(h, ref p)) return 0;
-            IntPtr child = WindowFromPoint(p);
-            if (child == IntPtr.Zero || GetAncestor(child, GA_ROOT) != h) return 0;
+            IntPtr child = ChildWindowFromPoint(h, p);
+            if (child == IntPtr.Zero) return h.ToInt64();
+            if (GetAncestor(child, GA_ROOT) != h) return 0;
             return child.ToInt64();
         }
 
@@ -671,6 +689,233 @@ namespace WindowCtl
             PostMessage(child, WM_LBUTTONDOWN, new IntPtr(1), xy);
             PostMessage(child, WM_LBUTTONUP, IntPtr.Zero, xy);
             return true;
+        }
+
+        // ---- Background input: posted messages, no Focus(), no cursor. ----
+        // These never raise the target window or move the real pointer, so the
+        // user can keep working elsewhere. Some apps (Chromium/Electron, games,
+        // raw-input apps) ignore posted input; callers must verify the effect
+        // by reading the window back and report honestly when nothing landed.
+
+        private static IntPtr TextTarget(IntPtr h)
+        {
+            IntPtr found = IntPtr.Zero;
+            EnumChildWindows(h, delegate(IntPtr child, IntPtr l)
+            {
+                StringBuilder cn = new StringBuilder(256);
+                GetClassName(child, cn, cn.Capacity);
+                string cls = cn.ToString().ToUpperInvariant();
+                if (cls.IndexOf("EDIT") >= 0 || cls.IndexOf("RICHEDIT") >= 0)
+                {
+                    found = child;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            if (found != IntPtr.Zero) return found;
+
+            RECT wr;
+            if (GetWindowRect(h, out wr))
+            {
+                POINT center;
+                center.X = (wr.Left + wr.Right) / 2;
+                center.Y = (wr.Top + wr.Bottom) / 2;
+                IntPtr at = WindowFromPoint(center);
+                if (at != IntPtr.Zero && GetAncestor(at, GA_ROOT) == h) return at;
+            }
+            return h;
+        }
+
+        private static IntPtr KeyLParam(ushort vk, bool alt, bool up)
+        {
+            int scan = (int)MapVirtualKey(vk, 0);
+            int lp = 1 | (scan << 16);
+            if (ExtendedKeys.Contains(vk)) lp |= (1 << 24);
+            if (alt) lp |= (1 << 29);
+            if (up) lp |= (1 << 30) | unchecked((int)0x80000000);
+            return new IntPtr(lp);
+        }
+
+        private static bool PostKey(IntPtr target, ushort vk, bool alt, bool up)
+        {
+            return PostMessage(target, up ? WM_KEYUP : WM_KEYDOWN, new IntPtr(vk), KeyLParam(vk, alt, up));
+        }
+
+        public static bool PostText(long hwnd, string text, int delayMs)
+        {
+            IntPtr h = new IntPtr(hwnd);
+            if (!IsWindow(h) || text == null || text.Length == 0) return false;
+            IntPtr target = TextTarget(h);
+            bool ok = true;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '\r') continue;
+                if (c == '\n')
+                {
+                    ok = PostKey(target, 0x0D, false, false) && ok;
+                    ok = PostMessage(target, WM_CHAR, new IntPtr(13), IntPtr.Zero) && ok;
+                    ok = PostKey(target, 0x0D, false, true) && ok;
+                }
+                else if (c == '\t')
+                {
+                    ok = PostKey(target, 0x09, false, false) && ok;
+                    ok = PostKey(target, 0x09, false, true) && ok;
+                }
+                else
+                {
+                    ok = PostMessage(target, WM_CHAR, new IntPtr(c), IntPtr.Zero) && ok;
+                }
+                if (delayMs > 0) System.Threading.Thread.Sleep(delayMs);
+            }
+            return ok;
+        }
+
+        /// <summary>Background version of SendCombo: same SendKeys-style syntax
+        /// (^S, %{F4}, +{TAB}, {ENTER}), delivered as posted messages instead of
+        /// SendInput. Posted modifiers are not visible to GetAsyncKeyState, so
+        /// apps that read physical key state may not see Ctrl/Alt/Shift; the
+        /// caller verifies the visible effect.</summary>
+        public static bool PostCombo(long hwnd, string keys)
+        {
+            if (string.IsNullOrEmpty(keys)) return false;
+            IntPtr h = new IntPtr(hwnd);
+            if (!IsWindow(h)) return false;
+            IntPtr target = TextTarget(h);
+
+            int i = 0;
+            while (i < keys.Length)
+            {
+                bool ctrl = false, alt = false, shift = false;
+                while (i < keys.Length && (keys[i] == '^' || keys[i] == '%' || keys[i] == '+'))
+                {
+                    if (keys[i] == '^') ctrl = true;
+                    else if (keys[i] == '%') alt = true;
+                    else shift = true;
+                    i++;
+                }
+                if (i >= keys.Length) return false;
+
+                int repeat = 1;
+                ushort vk = 0;
+                if (keys[i] == '{')
+                {
+                    int end = keys.IndexOf('}', i);
+                    if (end < 0) return false;
+                    string body = keys.Substring(i + 1, end - i - 1);
+                    i = end + 1;
+                    int space = body.IndexOf(' ');
+                    if (space > 0)
+                    {
+                        int parsed;
+                        if (int.TryParse(body.Substring(space + 1), out parsed)) repeat = parsed;
+                        body = body.Substring(0, space);
+                    }
+                    vk = NameToVk(body);
+                }
+                else
+                {
+                    short scan = VkKeyScan(keys[i]);
+                    if (scan == -1) return false;
+                    vk = (ushort)(scan & 0xFF);
+                    if ((scan & 0x100) != 0) shift = true;
+                    i++;
+                }
+                if (vk == 0) return false;
+
+                if (shift) PostKey(target, VK_SHIFT, false, false);
+                if (ctrl) PostKey(target, VK_CONTROL, false, false);
+                if (alt) PostKey(target, VK_MENU, true, false);
+
+                for (int n = 0; n < repeat; n++)
+                {
+                    PostKey(target, vk, alt, false);
+                    PostKey(target, vk, alt, true);
+                    if (repeat > 1) System.Threading.Thread.Sleep(12);
+                }
+
+                if (alt) PostKey(target, VK_MENU, true, true);
+                if (ctrl) PostKey(target, VK_CONTROL, false, true);
+                if (shift) PostKey(target, VK_SHIFT, false, true);
+                System.Threading.Thread.Sleep(15);
+            }
+            return true;
+        }
+
+        private static bool PostClickToChild(IntPtr h, POINT topClient)
+        {
+            IntPtr child = ChildWindowFromPoint(h, topClient);
+            POINT local = topClient;
+            if (child != IntPtr.Zero && child != h && GetAncestor(child, GA_ROOT) == h)
+            {
+                POINT screen = topClient;
+                if (ClientToScreen(h, ref screen) && ScreenToClient(child, ref screen)) local = screen;
+                else child = h;
+            }
+            else
+            {
+                child = h;
+            }
+            // Real buttons often ignore posted mouse messages (they need the
+            // capture a physical click sets). BM_CLICK is the message a button
+            // sends itself when clicked, so posting it to a BUTTON-class child
+            // is the reliable background click for buttons and checkboxes.
+            StringBuilder cn = new StringBuilder(256);
+            GetClassName(child, cn, cn.Capacity);
+            if (cn.ToString().ToUpperInvariant().IndexOf("BUTTON") >= 0)
+            {
+                SendMessage(child, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
+                return true;
+            }
+            IntPtr xy = new IntPtr((local.Y << 16) | (local.X & 0xFFFF));
+            PostMessage(child, WM_MOUSEMOVE, IntPtr.Zero, xy);
+            PostMessage(child, WM_LBUTTONDOWN, new IntPtr(1), xy);
+            System.Threading.Thread.Sleep(30);
+            PostMessage(child, WM_LBUTTONUP, IntPtr.Zero, xy);
+            return true;
+        }
+
+        public static bool PostClickAt(long hwnd, int clientX, int clientY)
+        {
+            IntPtr h = new IntPtr(hwnd);
+            if (!IsWindow(h) || IsIconic(h)) return false;
+            RECT cr;
+            if (!GetClientRect(h, out cr)) return false;
+            if (clientX < cr.Left || clientY < cr.Top || clientX >= cr.Right || clientY >= cr.Bottom) return false;
+            POINT pt;
+            pt.X = clientX;
+            pt.Y = clientY;
+            return PostClickToChild(h, pt);
+        }
+
+        public static long PostClickAtScreen(long hwnd, int screenX, int screenY)
+        {
+            IntPtr h = new IntPtr(hwnd);
+            if (!IsWindow(h) || IsIconic(h)) return 0;
+            POINT pt;
+            pt.X = screenX;
+            pt.Y = screenY;
+            if (!ScreenToClient(h, ref pt)) return 0;
+            if (!PostClickAt(hwnd, pt.X, pt.Y)) return 0;
+            return WindowAt(hwnd, pt.X, pt.Y);
+        }
+
+        /// <summary>Post a click at a screen point to whichever window owns it.
+        /// Returns the child that received it, or 0. For background
+        /// findtext --screen --click --bg: no cursor move, no focus change.</summary>
+        public static long PostClickAtPoint(int screenX, int screenY)
+        {
+            POINT pt;
+            pt.X = screenX;
+            pt.Y = screenY;
+            IntPtr at = WindowFromPoint(pt);
+            if (at == IntPtr.Zero) return 0;
+            IntPtr root = GetAncestor(at, GA_ROOT);
+            if (root == IntPtr.Zero) root = at;
+            POINT client = pt;
+            if (!ScreenToClient(root, ref client)) return 0;
+            if (!PostClickToChild(root, client)) return 0;
+            return WindowAt(root.ToInt64(), client.X, client.Y);
         }
 
         public static bool ClickScreen(int x, int y)

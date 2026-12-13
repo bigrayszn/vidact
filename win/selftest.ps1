@@ -26,7 +26,13 @@ function Start-TestApp {
     param([string]$Name, [string]$Script = 'clicktest.ps1', [string]$Log = '')
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $here "tests\$Script"), '-Name', $Name)
     if ($Log) { $a += @('-Log', $Log) }
-    $p = Start-Process powershell.exe -PassThru -ArgumentList $a
+    # Start-Process joins an ArgumentList array with plain spaces, so a repo
+    # path containing spaces (e.g. "Kilo Desktop") splits into bogus tokens
+    # and the test app never starts. Quote any argument that needs it.
+    $argLine = ($a | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join ' '
+    $p = Start-Process powershell.exe -PassThru -ArgumentList $argLine
     [void]$started.Add($p)
     return (Get-Hwnd $Name 15)
 }
@@ -37,6 +43,32 @@ function Get-Hwnd {
     $m = [regex]::Match($found, '0x[0-9A-Fa-f]+')
     if ($m.Success) { return $m.Value }
     return ''
+}
+
+$jobs = Join-Path $here 'jobs.ps1'
+
+function Invoke-JobsTasks {
+    param([hashtable]$Tasks, [string]$Mode = 'foreground', [int]$TimeoutSec = 180)
+    # No BOM: jobs.ps1 reads the file with ReadAllText | ConvertFrom-Json.
+    $file = Join-Path $env:TEMP ('vidact-jobs-test-' + [guid]::NewGuid().ToString('N') + '.json')
+    [System.IO.File]::WriteAllText($file, ($Tasks | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $jobs -Tasks $file -Mode $Mode 2>&1 | ForEach-Object { [string]$_ }
+    $job = $null
+    $m = [regex]::Match(($out -join "`n"), 'job=([A-Za-z0-9-]+)')
+    if ($m.Success) { $job = $m.Groups[1].Value }
+    if ($Mode -eq 'background' -and $job) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $jobs -Wait $job -TimeoutSec $TimeoutSec | Out-Null
+    }
+    $result = $null
+    $resultText = ''
+    if ($job) {
+        $rp = Join-Path $env:TEMP "vidact-jobs\$job\result.json"
+        if (Test-Path -LiteralPath $rp) {
+            $resultText = [System.IO.File]::ReadAllText($rp)
+            try { $result = $resultText | ConvertFrom-Json } catch { $result = $null }
+        }
+    }
+    return [pscustomobject]@{ Output = ($out -join "`n"); Job = $job; Result = $result; ResultText = $resultText }
 }
 
 function Check {
@@ -172,6 +204,112 @@ Check 'safety: type refuses a bare window title' {
     $out = (W type Notepad 'oops' 2>&1) -join "`n"
     Write-Host ('    ' + ($out.Split("`n")[-1]))
     ($out -match 'Refused') -or ($out -match 'refus')
+}
+
+Check 'background verbs: posted input, no focus steal, focus refused' {
+    $applog = Join-Path $env:TEMP ('winctl-bg-' + [guid]::NewGuid().ToString('N') + '.log')
+    $hwnd = Start-TestApp -Name (New-Title 'wh-bg') -Script 'keysapp.ps1' -Log $applog
+    if (-not $hwnd) { return $false }
+    $clicklog = Join-Path $env:TEMP ('winctl-bgclick-' + [guid]::NewGuid().ToString('N') + '.log')
+    $hwnd2 = Start-TestApp -Name (New-Title 'wh-bgclick') -Log $clicklog
+    if (-not $hwnd2) { return $false }
+    Start-Sleep -Milliseconds 1500
+    $t = "hwnd:$hwnd"
+    # The promise: a --bg verb never makes its target window the foreground
+    # window. Sample the foreground window after every verb; the desktop is
+    # live, so an unrelated window becoming active is not a failure here.
+    $targets = @($hwnd, $hwnd2)
+    $stoleFocus = $false
+    $results = @{}
+    $ops = @(
+        @{ label = 'type';     run = { (W type $t 'bg typed text' --bg) -join "`n" } },
+        @{ label = 'keys';     run = { (W keys $t 'x' --bg) -join "`n" } },
+        @{ label = 'focus';    run = { (W focus $t --bg 2>&1) -join "`n" } },
+        @{ label = 'findtext'; run = { (W findtext "hwnd:$hwnd2" 'PRESS ME' --click --bg) -join "`n" } }
+    )
+    foreach ($op in $ops) {
+        $before = [regex]::Match(((W active) -join "`n"), '0x[0-9A-Fa-f]+').Value
+        $out = & $op.run
+        $results[$op.label] = $out
+        Start-Sleep -Milliseconds 250
+        $after = [regex]::Match(((W active) -join "`n"), '0x[0-9A-Fa-f]+').Value
+        Write-Host ("    {0}: foreground {1} -> {2} :: {3}" -f $op.label, $before, $after, ($out.Split("`n")[-1].Trim()))
+        if ($after -in $targets) { $stoleFocus = $true }
+    }
+    $typed = $results['type']; $keyed = $results['keys']; $focused = $results['focus']; $clicked = $results['findtext']
+    Start-Sleep -Milliseconds 500
+    $logged = if (Test-Path $clicklog) { (Get-Content -LiteralPath $clicklog -Raw) } else { '' }
+    ($typed -match 'type=ok') -and ($typed -match 'mode=bg') -and `
+    ($keyed -match 'keys=ok') -and ($keyed -match 'mode=bg') -and `
+    ($focused -match 'refused') -and `
+    ($clicked -match 'click=posted') -and ($clicked -match 'mode=bg') -and ($logged -match 'button') -and `
+    (-not $stoleFocus)
+}
+
+Check 'jobs foreground: type+keys run to verified done' {
+    $applog = Join-Path $env:TEMP ('winctl-jobsfg-' + [guid]::NewGuid().ToString('N') + '.log')
+    $hwnd = Start-TestApp -Name (New-Title 'wh-jobsfg') -Script 'keysapp.ps1' -Log $applog
+    if (-not $hwnd) { return $false }
+    $t = "hwnd:$hwnd"
+    $tasks = @{ name = 'selftest-jobs-fg'; steps = @(
+        @{ verb = 'type'; args = @($t, 'jobs fg ok') },
+        @{ verb = 'keys'; args = @($t, '^s') }
+    ) }
+    $r = Invoke-JobsTasks -Tasks $tasks -Mode foreground
+    Write-Host ("    job=$($r.Job) " + (($r.Output -split "`n")[-1]))
+    $bad = 0
+    if ($r.Result) { $bad = @($r.Result.steps | Where-Object { -not $_.ok }).Count }
+    ($null -ne $r.Result) -and ($r.Result.status -eq 'done') -and ($bad -eq 0) -and `
+    ($r.ResultText -match 'type=ok') -and ($r.ResultText -match '"mode":\s*"foreground"')
+}
+
+Check 'jobs background: hidden job, waitable, steps mode=bg' {
+    $applog = Join-Path $env:TEMP ('winctl-jobsbg-' + [guid]::NewGuid().ToString('N') + '.log')
+    $hwnd = Start-TestApp -Name (New-Title 'wh-jobsbg') -Script 'keysapp.ps1' -Log $applog
+    if (-not $hwnd) { return $false }
+    $t = "hwnd:$hwnd"
+    $tasks = @{ name = 'selftest-jobs-bg'; steps = @(
+        @{ verb = 'type'; args = @($t, 'jobs bg ok') },
+        @{ verb = 'keys'; args = @($t, 'x') }
+    ) }
+    $r = Invoke-JobsTasks -Tasks $tasks -Mode background -TimeoutSec 180
+    $statusOut = ''
+    if ($r.Job) {
+        $statusOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $jobs -Status $r.Job 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    }
+    Write-Host ("    job=$($r.Job) status: " + (($statusOut -split "`n")[0]))
+    $bad = 0
+    if ($r.Result) { $bad = @($r.Result.steps | Where-Object { -not $_.ok }).Count }
+    ($null -ne $r.Result) -and ($r.Result.status -eq 'done') -and ($bad -eq 0) -and `
+    ($r.ResultText -match 'mode=bg') -and ($statusOut -match 'status=done')
+}
+
+Check 'jobs parallel subagents: two background children done' {
+    $h1 = Start-TestApp -Name (New-Title 'wh-jpar1') -Script 'keysapp.ps1'
+    if (-not $h1) { return $false }
+    $h2 = Start-TestApp -Name (New-Title 'wh-jpar2') -Script 'keysapp.ps1'
+    if (-not $h2) { return $false }
+    $tasks = @{ name = 'selftest-jobs-par'; steps = @(
+        @{ parallel = $true; agents = @(
+            @{ name = 'par-one'; steps = @( @{ verb = 'type'; args = @("hwnd:$h1", 'parallel one') } ) },
+            @{ name = 'par-two'; steps = @( @{ verb = 'keys'; args = @("hwnd:$h2", 'y') } ) }
+        ) }
+    ) }
+    $r = Invoke-JobsTasks -Tasks $tasks -Mode background -TimeoutSec 240
+    Write-Host ("    job=$($r.Job) " + (($r.Output -split "`n")[-1]))
+    if (-not $r.Result -or $r.Result.status -ne 'done') { return $false }
+    $step = @($r.Result.steps)[0]
+    Write-Host ("    parallel evidence: " + $step.evidence)
+    $okChildren = 0
+    foreach ($m in [regex]::Matches([string]$step.evidence, 'job=([A-Za-z0-9-]+)')) {
+        $rp = Join-Path $env:TEMP ("vidact-jobs\" + $m.Groups[1].Value + "\result.json")
+        if (Test-Path -LiteralPath $rp) {
+            $child = ([System.IO.File]::ReadAllText($rp) | ConvertFrom-Json)
+            if ($child.status -eq 'done') { $okChildren++ }
+        }
+    }
+    Write-Host ("    children done: $okChildren/2")
+    $step.ok -and ($step.evidence -match 'par-one:done') -and ($step.evidence -match 'par-two:done') -and ($okChildren -eq 2)
 }
 
 Write-Host ""

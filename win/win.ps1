@@ -789,10 +789,14 @@ function Invoke-Verb {
 
     $first = $false
     $force = $false
+    $bg = $false
     $clean = New-Object System.Collections.ArrayList
     foreach ($a in $rest) {
         if ($a -eq '--first') { $first = $true; continue }
         if ($a -eq '--force') { $force = $true; continue }
+        # --bg: deliver input by posted messages. Never focuses a window and
+        # never moves the real cursor, so the user keeps working elsewhere.
+        if ($a -eq '--bg') { $bg = $true; continue }
         [void]$clean.Add($a)
     }
     $rest = $clean.ToArray()
@@ -822,6 +826,9 @@ function Invoke-Verb {
         }
         'focus' {
             $w = Get-ActionTarget -Selector $rest[0] -First:$first -Force:$force
+            if ($bg) {
+                return "focus=refused 0x$($w.Hwnd.ToString('X')) mode=bg reason=background_runs_never_take_focus"
+            }
             $ok = [WindowCtl.Ctrl]::Focus($w.Hwnd)
             return "focus=$ok 0x$($w.Hwnd.ToString('X')) $($w.Title)"
         }
@@ -837,6 +844,22 @@ function Invoke-Verb {
             }
             $text = ($parts -join ' ')
             if (-not $text) { throw 'Give the text to type.' }
+            if ($bg) {
+                # Posted straight to the window's own edit control: the window
+                # is never focused and the user is never interrupted.
+                $beforeBg = Get-WindowTextSafe -Hwnd $w.Hwnd
+                if (-not [WindowCtl.Ctrl]::PostText($w.Hwnd, $text, $delay)) {
+                    return "type=failed 0x$($w.Hwnd.ToString('X')) chars=$($text.Length) mode=bg"
+                }
+                Start-Sleep -Milliseconds 250
+                $afterBg = Get-WindowTextSafe -Hwnd $w.Hwnd
+                if ($afterBg.Length -gt 0 -and $afterBg.Contains($text.Trim())) {
+                    return "type=ok 0x$($w.Hwnd.ToString('X')) chars=$($text.Length) verified=yes mode=bg"
+                }
+                $proofBg = if ($afterBg -ne $beforeBg) { 'verified=changed' } else { 'verified=no' }
+                $statusBg = if ($afterBg -ne $beforeBg) { 'ok' } else { 'sent' }
+                return "type=$statusBg 0x$($w.Hwnd.ToString('X')) chars=$($text.Length) $proofBg mode=bg"
+            }
             $before = Get-WindowTextSafe -Hwnd $w.Hwnd
             $how = 'input'
             if (-not [WindowCtl.Ctrl]::TypeText($w.Hwnd, $text, $delay)) {
@@ -862,32 +885,42 @@ function Invoke-Verb {
             $keys = ($rest[1..($rest.Count - 1)] -join ' ')
             $hex = '0x' + $w.Hwnd.ToString('X')
 
-            # A key press reaches the window only when that window holds the keyboard
-            # focus. SendInput sends to the focused thread, so check the focus first.
-            # Another app can take the foreground back, so try three times.
-            $fg = 0
-            for ($try = 1; $try -le 3; $try++) {
-                [void][WindowCtl.Ctrl]::Focus($w.Hwnd)
-                Start-Sleep -Milliseconds 200
-                $fg = [WindowCtl.Ctrl]::Foreground()
-                if ($fg -eq $w.Hwnd) { break }
-            }
-            if ($fg -ne $w.Hwnd) {
-                $who = [WindowCtl.Ctrl]::Get($fg)
-                $name = if ($who) { "'$($who.Title)'" } else { 'none' }
-                return "keys=failed $hex keys=$keys reason=not_foreground focus=$name"
-            }
             $focus = [WindowCtl.Ctrl]::FocusedWindow($w.Hwnd)
-            if ($focus -eq 0) {
-                return "keys=failed $hex keys=$keys reason=no_focus_control (this window turned input off)"
-            }
-            if ([WindowCtl.Ctrl]::RootWindow($focus) -ne $w.Hwnd) {
-                return "keys=failed $hex keys=$keys reason=focus_in_other_window focus=0x$($focus.ToString('X'))"
+            if ($bg) {
+                # Background: the combo is posted to the window's own focused
+                # control below. No focus change, and success still requires
+                # visible evidence (the checks after sending decide).
+            } else {
+                # A key press reaches the window only when that window holds the keyboard
+                # focus. SendInput sends to the focused thread, so check the focus first.
+                # Another app can take the foreground back, so try three times.
+                $fg = 0
+                for ($try = 1; $try -le 3; $try++) {
+                    [void][WindowCtl.Ctrl]::Focus($w.Hwnd)
+                    Start-Sleep -Milliseconds 200
+                    $fg = [WindowCtl.Ctrl]::Foreground()
+                    if ($fg -eq $w.Hwnd) { break }
+                }
+                if ($fg -ne $w.Hwnd) {
+                    $who = [WindowCtl.Ctrl]::Get($fg)
+                    $name = if ($who) { "'$($who.Title)'" } else { 'none' }
+                    return "keys=failed $hex keys=$keys reason=not_foreground focus=$name"
+                }
+                if ($focus -eq 0) {
+                    return "keys=failed $hex keys=$keys reason=no_focus_control (this window turned input off)"
+                }
+                if ([WindowCtl.Ctrl]::RootWindow($focus) -ne $w.Hwnd) {
+                    return "keys=failed $hex keys=$keys reason=focus_in_other_window focus=0x$($focus.ToString('X'))"
+                }
             }
 
             $before = Get-WindowKeys
             $textBefore = Get-WindowTextSafe -Hwnd $w.Hwnd
-            if (-not [WindowCtl.Ctrl]::SendCombo($w.Hwnd, $keys)) {
+            if ($bg) {
+                if (-not [WindowCtl.Ctrl]::PostCombo($w.Hwnd, $keys)) {
+                    return "keys=failed $hex keys=$keys mode=bg reason=post_refused"
+                }
+            } elseif (-not [WindowCtl.Ctrl]::SendCombo($w.Hwnd, $keys)) {
                 return "keys=failed $hex keys=$keys reason=send_input_refused"
             }
             Start-Sleep -Milliseconds 500
@@ -910,16 +943,32 @@ function Invoke-Verb {
                 $textAfter = Get-WindowTextSafe -Hwnd $w.Hwnd
                 if ($textAfter -ne $textBefore) { [void]$evidence.Add('text_changed=yes') }
             }
+            $modeBg = if ($bg) { ' mode=bg' } else { '' }
             if ($evidence.Count -gt 0) {
-                return "keys=ok $hex keys=$keys focus=0x$($focus.ToString('X')) $($evidence -join ' ')"
+                return "keys=ok $hex keys=$keys$modeBg focus=0x$($focus.ToString('X')) $($evidence -join ' ')"
             }
-            return "keys=delivered $hex keys=$keys focus=0x$($focus.ToString('X')) effect=none (key reached the window, but nothing visible changed)"
+            return "keys=delivered $hex keys=$keys$modeBg focus=0x$($focus.ToString('X')) effect=none (key reached the window, but nothing visible changed)"
         }
         'click' {
             $w = Get-NamedTarget -Selector $rest[0] -Verb 'click' -Force $force
             $x = [int]$rest[1]
             $y = [int]$rest[2]
             $cursor = $rest -contains '--cursor'
+            if ($bg -and $cursor) {
+                return "click=failed 0x$($w.Hwnd.ToString('X')) at=$x,$y mode=bg reason=cursor_needs_foreground"
+            }
+            if ($bg) {
+                # Posted to the child control under the point (buttons get
+                # BM_CLICK). Works on covered windows; never moves the cursor.
+                $childBg = [WindowCtl.Ctrl]::WindowAt($w.Hwnd, $x, $y)
+                if ($childBg -eq 0) {
+                    return "click=outside 0x$($w.Hwnd.ToString('X')) at=$x,$y mode=bg"
+                }
+                if (-not [WindowCtl.Ctrl]::PostClickAt($w.Hwnd, $x, $y)) {
+                    return "click=failed 0x$($w.Hwnd.ToString('X')) at=$x,$y mode=bg reason=post_refused"
+                }
+                return "click=posted 0x$($w.Hwnd.ToString('X')) at=$x,$y into=0x$($childBg.ToString('X')) mode=bg"
+            }
             if (-not [WindowCtl.Ctrl]::ClickAt($w.Hwnd, $x, $y, $cursor)) {
                 return "click=failed 0x$($w.Hwnd.ToString('X')) at=$x,$y"
             }
@@ -1067,6 +1116,7 @@ function Invoke-Verb {
         'findtext' {
             if ($rest.Count -lt 2) { throw 'Give a window and the text, for example: findtext Notepad "Save As" --click' }
             $click = $rest -contains '--click'
+            $modeBg = if ($bg) { ' mode=bg' } else { '' }
             $onScreen = $rest[0] -eq '--screen'
             $words = @($rest[1..($rest.Count - 1)] | Where-Object { $_ -ne '--click' })
             $needle = ($words -join ' ')
@@ -1075,7 +1125,16 @@ function Invoke-Verb {
                 $hit = Find-TextInLines -Lines $lines -Needle $needle
                 if (-not $hit) { throw "Text '$needle' was not found on the screen." }
                 if (-not $click) {
-                    return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) on=screen"
+                    return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) on=screen$modeBg"
+                }
+                if ($bg) {
+                    # Posted to whichever window owns the point: no cursor
+                    # move, no focus change.
+                    $intoBg = [WindowCtl.Ctrl]::PostClickAtPoint($hit.X, $hit.Y)
+                    if ($intoBg -eq 0) {
+                        return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=outside mode=bg"
+                    }
+                    return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=posted mode=bg into=0x$($intoBg.ToString('X'))"
                 }
                 if (-not [WindowCtl.Ctrl]::ClickScreen($hit.X, $hit.Y)) {
                     return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=failed"
@@ -1089,7 +1148,18 @@ function Invoke-Verb {
             $hit = Find-TextInLines -Lines $lines -Needle $needle
             if (-not $hit) { throw "Text '$needle' was not found in that window." }
             if (-not $click) {
-                return "found='$($hit.Text)' at=$($hit.X),$($hit.Y)"
+                return "found='$($hit.Text)' at=$($hit.X),$($hit.Y)$modeBg"
+            }
+            if ($bg) {
+                # Posted to the child control under the found point (buttons
+                # get BM_CLICK). The window is never focused or raised.
+                $cxBg = [int]$hit.X - $w.Left
+                $cyBg = [int]$hit.Y - $w.Top
+                $intoBg = [WindowCtl.Ctrl]::WindowAt($w.Hwnd, $cxBg, $cyBg)
+                if ($intoBg -eq 0 -or -not [WindowCtl.Ctrl]::PostClickAt($w.Hwnd, $cxBg, $cyBg)) {
+                    return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=outside mode=bg"
+                }
+                return "found='$($hit.Text)' at=$($hit.X),$($hit.Y) click=posted mode=bg into=0x$($intoBg.ToString('X'))"
             }
             [void][WindowCtl.Ctrl]::Focus($w.Hwnd)
             Start-Sleep -Milliseconds 150

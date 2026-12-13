@@ -151,7 +151,29 @@ Jobs keep `meta.json`, `log.txt` and `result.json` in
 `%LOCALAPPDATA%\Vidact\jobs\<id>`.
 
 Background work runs in a hidden window with `CreateNoWindow`, so it does not
-bring any window to the front and does not take your keyboard focus.
+bring any window to the front and does not take your keyboard focus. At the verb
+level too: a background job passes `--bg` to `type`, `keys`, `click` and
+`findtext`, which posts input straight to the target window without focusing it
+or moving the real cursor (`focus --bg` refuses outright).
+
+### Deterministic verb-step jobs (`jobs.ps1`)
+
+`jobs.ps1` runs an exact JSON program of `win.ps1` verbs — no model, every step
+verified against its evidence line. Foreground blocks; background returns a job
+id immediately and its steps post input with `--bg`, so several jobs and
+subagents can run in parallel without touching your screen:
+
+```powershell
+powershell -File .\win\jobs.ps1 -Tasks job.json -Mode background
+powershell -File .\win\jobs.ps1 -Wait <jobid>
+powershell -File .\win\jobs.ps1 -Status <jobid>   # -Log, -Stop, -ListJobs too
+```
+
+A step is `{ "verb": "type", "args": ["hwnd:0x1A2B4C", "hello"] }`, a subagent is
+`{ "agent": { "steps": [...] } }`, and `{ "agents": [...], "parallel": true }`
+runs subagents at the same time. Jobs live in `%TEMP%\vidact-jobs\<jobid>\`. The
+MCP `job_run` / `job_status` / `job_log` / `job_wait` / `job_stop` tools wrap the
+same runner.
 
 ## Requirements
 
@@ -189,8 +211,9 @@ folder to your `PATH`, then the examples below work as written.
 | `win.ps1` | the verbs, the guard, the OCR and UI Automation helpers, session mode |
 | `WindowCtl.cs` | Win32 calls: list, focus, type, keys, click, capture, OCR capture |
 | `agent.ps1` | agents, subagents, background jobs, job control |
+| `jobs.ps1` | deterministic verb-step jobs: foreground/background, parallel subagents |
 | `app-demo.ps1` | the Explorer and Notepad demos |
-| `selftest.ps1` | 13 checks on real windows |
+| `selftest.ps1` | 17 checks on real windows |
 | `tests/*.ps1` | guard, keys, OCR, UI Automation, click and safety suites |
 | `elevate-setup.ps1`, `elevated-run.ps1` | optional admin helper |
 | `mcp-call.py`, `mcp-check.py` | call MCP servers (filesystem, browser) from a terminal |
@@ -202,7 +225,7 @@ parallel run gives false failures.
 
 | Suite | Checks |
 |---|---|
-| `selftest.ps1` | 13 |
+| `selftest.ps1` | 17 |
 | `tests/guard-test.ps1` | 13 |
 | `tests/keys-test.ps1` | 11 |
 | `tests/ocr-test.ps1` | 10 |
@@ -217,8 +240,9 @@ parallel run gives false failures.
   than its real size.
 * A window that is minimized has no picture and no controls to read. Restore it
   first.
-* `keys` needs the window in front; it tries the focus three times, then says
-  `reason=not_foreground`.
+* Foreground `keys` needs the window in front; it tries the focus three times,
+  then says `reason=not_foreground`. (`keys --bg` posts the combo instead and
+  verifies the visible effect.)
 * OCR reads glyphs, not logic: digits and `rn`/`m` can be misread at scale 1.
 
 ## License

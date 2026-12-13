@@ -18,7 +18,7 @@ It finds the toolkit at `../win/win.ps1` relative to itself. Override with:
 $env:VIDACT_PS1 = "C:\path\to\win.ps1"
 ```
 
-## Tools (23)
+## Tools (36)
 
 ### Eyes
 
@@ -57,6 +57,20 @@ $env:VIDACT_PS1 = "C:\path\to\win.ps1"
 | `send_keys_to` | `{ title, keys }` |
 | `clipboard_get` | `{}` |
 | `clipboard_set` | `{ text }` |
+
+### Verb-step jobs (`jobs.ps1`, deterministic)
+
+An exact JSON program of `win.ps1` verb steps — no model involved. Background
+mode runs hidden; its input steps use `--bg` and never take focus. Results are
+per-step verified evidence. (Distinct from the model-driven `agent_*` tools.)
+
+| Tool | Input |
+| --- | --- |
+| `job_run` | `{ tasks, mode?: "foreground"\|"background", wait?: boolean, timeoutSec? }` — `tasks` is a job object (`{name?, mode?, steps:[...]}`) or a steps array. Background without `wait` returns `{started, job}` immediately. |
+| `job_status` | `{ job? }` — one job's status, or a recent-jobs list when omitted. |
+| `job_log` | `{ job, tail? }` — progress and per-step evidence lines. |
+| `job_wait` | `{ job, timeoutSec? }` — blocks until done, returns the result JSON. |
+| `job_stop` | `{ job }` — kills the job's worker process tree. |
 
 ## Register
 
