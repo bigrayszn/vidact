@@ -644,7 +644,7 @@ function Invoke-AgentWorker([string]$id) {
         if ($ans) { $finish = $ans; break }
         # Read-only task answered straight from context (no action yet) counts
         # too; otherwise give one nudge to move the sentence into `answer`.
-        if ($thoughtConcrete -and ($lastWasRead -or ($readOnlyTask -and ($noneNoAnswer -ge 1 -or -not $actionEntries.Count)))) {
+        if ($thoughtConcrete -and ($lastWasRead -or ($readOnlyTask -and $actionEntries.Count -ge 1 -and $noneNoAnswer -ge 1))) {
           $finish = $thoughtTxt
           & $log '    (none with no answer; accepted the concrete thought after a read)'
           break
