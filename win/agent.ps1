@@ -343,12 +343,17 @@ function Invoke-Chat([string]$engine, [string]$model, [string]$system, [string]$
       thought = @{ type = 'string' }
       answer = @{ type = 'string' }
       done = @{ type = 'boolean' }
-      action = @{ type = 'string'; enum = @('see','window','find','click','type','keys','wait','uia','uia-text','launch','close','none') }
-      text = @{ type = 'string' }
-      word = @{ type = 'string' }
-      key = @{ type = 'string' }
-      title = @{ type = 'string' }
-      ms = @{ type = 'integer' }
+action = @{ type = 'string'; enum = @('see','window','find','click','type','keys','wait','uia','uia-text','launch','close','file','none') }
+text = @{ type = 'string' }
+word = @{ type = 'string' }
+key = @{ type = 'string' }
+title = @{ type = 'string' }
+ms = @{ type = 'integer' }
+path = @{ type = 'string' }
+path2 = @{ type = 'string' }
+file_action = @{ type = 'string'; enum = @('list','search','read','write','copy','move','delete') }
+content = @{ type = 'string' }
+pattern = @{ type = 'string' }
     }
     required = @('thought','done','action','answer')
   }
@@ -472,6 +477,7 @@ Actions (action field):
   uia-text        - read the control text of the working window
   launch          - start an app or open a path/URL; text MUST be the program/path/URL. Its new window becomes the working window; do not open it twice.
   close           - close the working window
+  file            - file system action; file_action MUST be list/search/read/write/copy/move/delete, path MUST be the full path
   none            - nothing useful to do this turn
 
 Turn shapes (copy the shape, fill the field; an empty field means the turn is rejected):
@@ -481,6 +487,15 @@ Turn shapes (copy the shape, fill the field; an empty field means the turn is re
   press keys           : {"thought":"<why>","answer":"","done":false,"action":"keys","key":"<e.g. ctrl+s>"}
   find/click by phrase : {"thought":"<why>","answer":"","done":false,"action":"click","word":"<exact phrase>"}
   finish               : {"thought":"<why>","answer":"<one verified sentence>","done":true,"action":"none"}
+
+File actions (no window needed):
+  list files       : {"thought":"<why>","answer":"","done":false,"action":"file","file_action":"list","path":"C:\\folder"}
+  read file        : {"thought":"<why>","answer":"","done":false,"action":"file","file_action":"read","path":"C:\\folder\\file.txt"}
+  write file       : {"thought":"<why>","answer":"","done":false,"action":"file","file_action":"write","path":"C:\\folder\\file.txt","content":"text to write"}
+  search files     : {"thought":"<why>","answer":"","done":false,"action":"file","file_action":"search","path":"C:\\folder","pattern":"*.txt"}
+  copy file        : {"thought":"<why>","answer":"","done":false,"action":"file","file_action":"copy","path":"C:\\src.txt","path2":"C:\\dst.txt"}
+  move file        : {"thought":"<why>","answer":"","done":false,"action":"file","file_action":"move","path":"C:\\src.txt","path2":"C:\\dst.txt"}
+  delete file      : {"thought":"<why>","answer":"","done":false,"action":"file","file_action":"delete","path":"C:\\file.txt"}
 
 First, bind the working window: if the task names a window and none is bound
 yet, your first action must be 'window' with that exact title. type/keys/uia/
@@ -611,7 +626,7 @@ function Invoke-AgentWorker([string]$id) {
                        ($thoughtTxt -match '^i\s+(will|need to|should|am going to)\b')
         $thoughtConcrete = ($tWords.Count -ge 3) -and (-not $metaThought)
       }
-      $actionEntries = @($history | Where-Object { $_ -match '^- (see|window|find|click|type|keys|wait|uia|uia-text|launch|close) ' })
+      $actionEntries = @($history | Where-Object { $_ -match '^- (see|window|find|click|type|keys|wait|uia|uia-text|launch|close|file) ' })
       $lastActionEntry = if ($actionEntries.Count) { $actionEntries[-1] } else { '' }
       $lastWasRead = [bool]($lastActionEntry -match '^- (see|window|uia-text|find) ')
       if ($d.done) {
@@ -672,6 +687,7 @@ function Invoke-AgentWorker([string]$id) {
         'keys'   { if ([string]::IsNullOrWhiteSpace([string]$d.key)) { $missing = 'key' } }
         'uia'    { if ([string]::IsNullOrWhiteSpace([string]$d.word)) { $missing = 'word' } }
         'launch' { if ([string]::IsNullOrWhiteSpace([string]$d.text)) { $missing = 'text' } }
+        'file'   { if ([string]::IsNullOrWhiteSpace([string]$d.path)) { $missing = 'path' } }
       }
       if ($missing) {
         $invalidCount++
@@ -696,7 +712,7 @@ function Invoke-AgentWorker([string]$id) {
       # Cross-verb read loop: a model that alternates see/uia-text never trips
       # the exact-signature counter below, so count consecutive reads of any
       # kind. After 3, the answer is already on screen: force a finish turn.
-      $isRead = $d.action -in @('see','window','uia-text','find','uia')
+      $isRead = $d.action -in @('see','window','uia-text','find','uia','file')
       if ($isRead) { $consecReads++ } else { $consecReads = 0 }
       if ($isRead -and $consecReads -ge 3) {
         if ($readNudges -lt 3) {
@@ -715,7 +731,7 @@ function Invoke-AgentWorker([string]$id) {
         # A model that re-reads the same window three times usually already
         # HAS the answer on screen. Force a finish turn (the last read is
         # still in context) instead of failing the whole job.
-        if ($d.action -in @('see','window','uia-text','find') -and $readNudges -lt 2) {
+        if ($d.action -in @('see','window','uia-text','find','file') -and $readNudges -lt 2) {
           $readNudges++
           $sameCount = 0
           & $log '    (same read 3 times; forcing a finish turn)'
@@ -809,6 +825,57 @@ function Invoke-AgentWorker([string]$id) {
             } catch { $r = @{ ok = $false; out = ''; err = "$_" } }
           }
         'close'     { $r = Invoke-Win @('close', $target) 30000 }
+        'file'      {
+            $fa = [string]$d.file_action
+            $fp = [string]$d.path
+            $fp2 = [string]$d.path2
+            $fc = [string]$d.content
+if (-not $fc -and $d.text) { $fc = [string]$d.text }
+            $fpat = [string]$d.pattern
+            try {
+                switch ($fa) {
+                    'list' {
+                        $items = Get-ChildItem -Path $fp -ErrorAction Stop | Select-Object -First 50 Name, @{n='Type';e={if($_.PSIsContainer){'DIR'}else{'FILE'}}}, Length, LastWriteTime
+                        $r = @{ ok = $true; out = ($items | Format-Table -AutoSize | Out-String).Trim() }
+                    }
+                    'search' {
+                        $found = Get-ChildItem -Path $fp -Recurse -Filter $fpat -ErrorAction SilentlyContinue | Select-Object -First 30 FullName
+                        $r = @{ ok = $true; out = ($found | ForEach-Object { $_.FullName }) -join "`n" }
+                        if (-not $found) { $r.out = "No files matching '$fpat' found in $fp" }
+                    }
+                    'read' {
+                        if (Test-Path $fp) {
+                            $txt = [IO.File]::ReadAllText($fp)
+                            if ($txt.Length -gt 2000) { $txt = $txt.Substring(0, 2000) + '...[truncated]' }
+                            $r = @{ ok = $true; out = $txt }
+                        } else { $r = @{ ok = $false; out = ''; err = "File not found: $fp" } }
+                    }
+                    'write' {
+                        $dir = Split-Path $fp -Parent
+                        if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+                        [IO.File]::WriteAllText($fp, $fc, [Text.Encoding]::UTF8)
+                        $r = @{ ok = $true; out = "Written $($fc.Length) chars to $fp" }
+                    }
+                    'copy' {
+                        Copy-Item -Path $fp -Destination $fp2 -Force
+                        $r = @{ ok = $true; out = "Copied $fp to $fp2" }
+                    }
+                    'move' {
+                        Move-Item -Path $fp -Destination $fp2 -Force
+                        $r = @{ ok = $true; out = "Moved $fp to $fp2" }
+                    }
+                    'delete' {
+                        # Move to Recycle Bin
+                        $shell = New-Object -ComObject Shell.Application
+                        $folder = $shell.Namespace((Split-Path $fp -Parent))
+                        $item = $folder.ParseName((Split-Path $fp -Leaf))
+                        if ($item) { $item.InvokeVerb('delete') } else { Remove-Item $fp -Force }
+                        $r = @{ ok = $true; out = "Deleted to Recycle Bin: $fp" }
+                    }
+                    default { $r = @{ ok = $false; out = ''; err = "Unknown file_action: $fa" } }
+                }
+            } catch { $r = @{ ok = $false; out = ''; err = "$_" } }
+        }
         default     { $r = @{ ok = $false; out = ''; err = "unknown action $($d.action)" } }
       }
       $res = if ($r.ok) { $r.out } else { 'ERR: ' + $r.err }
@@ -817,10 +884,10 @@ function Invoke-AgentWorker([string]$id) {
       # screen dumps in the history only bloats the prompt and slows the model,
       # so store the first line of a read and a short result for everything else.
       $histRes = $res
-      if ($d.action -in @('see','window','uia-text')) { $histRes = ($res -split "`r?`n")[0] }
+      if ($d.action -in @('see','window','uia-text','file')) { $histRes = ($res -split "`r?`n")[0] }
       if ($histRes.Length -gt 240) { $histRes = $histRes.Substring(0, 240) + '...' }
       [void]$history.Add(("- {0} {1} => {2}" -f $d.action, $argtxt, ($histRes -replace "`r?`n", ' ')))
-      if ($d.action -in @('type','keys','click','uia','launch','close')) { $screenDirty = $true }
+      if ($d.action -in @('type','keys','click','uia','launch','close','file')) { $screenDirty = $true }
       & $log ("    -> {0}" -f (($res -replace "`r?`n", ' ')))
       if ($d.action -eq 'type' -and $r.ok -and $r.out -match 'verified=yes') {
         $lastTypedText = [string]$d.text
