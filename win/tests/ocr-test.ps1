@@ -75,10 +75,19 @@ $results['behind reads a covered window'] = ($behind -match 'PRESS')
 $results['behind did not need the front'] = ($behind -match 'ocr=ok')
 
 Write-Output ''
+# findtext --click is a real screen click. The test window must be in front,
+# or the click lands on the window that covers it. Bring it forward and check.
+$null = Out (W focus $hwnd)
+Start-Sleep -Milliseconds 500
+$nowFront = [regex]::Match((Out (W active)), '0x[0-9A-Fa-f]+').Value
+if ($nowFront -ne $hwnd) { Write-Output "   setup: test window not in front (front=$nowFront, want $hwnd)" }
 Write-Output '-- findtext PRESS ME --click'
 $click = Out (W findtext $target 'PRESS ME' --click)
 Write-Output ('   ' + $click.Trim())
-Start-Sleep -Milliseconds 900
+# Wait for the click to reach the test window (up to 5 s) instead of a fixed sleep.
+$deadline = (Get-Date).AddSeconds(5)
+while (-not (Test-Path $log) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+Start-Sleep -Milliseconds 200
 $logged = if (Test-Path $log) { (Get-Content $log) -join ' | ' } else { '(nothing)' }
 Write-Output ("   log: " + $logged)
 $results['findtext finds the phrase'] = ($click -match 'found=')

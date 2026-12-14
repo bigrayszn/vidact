@@ -1322,6 +1322,28 @@ function Invoke-Verb {
             [void][WindowCtl.Ctrl]::Focus($w.Hwnd)
             Start-Sleep -Milliseconds 200
 
+            if ($bg) {
+                # Background: no focus, no screen click, no cursor move. Only control
+                # patterns and a posted click to the control's own window.
+                if (-not $hit) { throw "No control named '$name' in that window." }
+                $type = $hit.Current.ControlType.ProgrammaticName -replace 'ControlType\.', ''
+                $bgHow = ''
+                $pat = $null
+                try { if ($hit.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) { $pat.Invoke(); $bgHow = 'invoked' } } catch { }
+                if (-not $bgHow) { try { if ($hit.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) { $pat.Select(); $bgHow = 'selected' } } catch { } }
+                if (-not $bgHow) { try { if ($hit.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) { $pat.Toggle(); $bgHow = 'toggled' } } catch { } }
+                if (-not $bgHow) {
+                    $nat = 0
+                    try { $nat = [long]$hit.Current.NativeWindowHandle } catch { }
+                    if ($nat -ne 0 -and [WindowCtl.Ctrl]::ClickHwnd($nat)) { $bgHow = "posted 0x$($nat.ToString('X'))" }
+                }
+                if (-not $bgHow) { return "uia-click=failed name=$name type=$type mode=bg (no background method works; nothing was pressed)" }
+                Start-Sleep -Milliseconds 300
+                $after = Find-UiaElement -Hwnd $w.Hwnd -Name $name
+                $gone = if (-not $after) { 'gone=yes' } else { 'gone=no' }
+                return "uia-click=ok name=$name type=$type how=$bgHow mode=bg $gone"
+            }
+
             if (-not $hit -and $parentEl) {
                 # A tab shows its close button only while it is the active tab.
                 $sel = $null

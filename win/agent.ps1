@@ -777,7 +777,7 @@ function Invoke-AgentWorker([string]$id) {
         }
         'keys'      { $a = @('keys', $target, $d.key); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
         'wait'      { Start-Sleep -Milliseconds ([int]$(if ($d.ms) { $d.ms } else { 500 })); $r = @{ ok = $true; out = 'waited' } }
-        'uia'       { $r = Invoke-Win @('uia-click', $target, $d.word) 30000 }
+        'uia'       { $a = @('uia-click', $target, $d.word); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
         'uia-text'  { $r = Invoke-Win @('uia-text', $target) 30000 }
         'launch'    {
             try {
