@@ -679,6 +679,14 @@ function Invoke-AgentWorker([string]$id) {
       # action), so enforce them here. An empty title used to become a bare
       # "see" and read the whole desktop; never execute an invalid action.
       $missing = ''
+# Extract path2 from task text for copy/move if model didn't provide it
+if ($d.action -eq 'file' -and $d.file_action -in @('copy','move')) {
+    $fp2test = [string]$d.path2
+    if (-not $fp2test) {
+        $tm = [regex]::Match([string]$meta.task, '(?i)(?:to|into|destination)\s+[''"]?([A-Za-z]:\\[^\s''"]+)[''"]?')
+        if ($tm.Success) { $d | Add-Member -NotePropertyName 'path2' -NotePropertyValue $tm.Groups[1].Value -Force }
+    }
+}
       switch ($d.action) {
         'window' { if ([string]::IsNullOrWhiteSpace([string]$d.title)) { $missing = 'title' } }
         'find'   { if ([string]::IsNullOrWhiteSpace([string]$d.word)) { $missing = 'word' } }
@@ -687,7 +695,7 @@ function Invoke-AgentWorker([string]$id) {
         'keys'   { if ([string]::IsNullOrWhiteSpace([string]$d.key)) { $missing = 'key' } }
         'uia'    { if ([string]::IsNullOrWhiteSpace([string]$d.word)) { $missing = 'word' } }
         'launch' { if ([string]::IsNullOrWhiteSpace([string]$d.text)) { $missing = 'text' } }
-        'file'   { if ([string]::IsNullOrWhiteSpace([string]$d.path)) { $missing = 'path' } }
+        'file'   { if ([string]::IsNullOrWhiteSpace([string]$d.path)) { $missing = 'path' } elseif ($d.file_action -in @('copy','move') -and [string]::IsNullOrWhiteSpace([string]$d.path2)) { $missing = 'path2' } }
       }
       if ($missing) {
         $invalidCount++
