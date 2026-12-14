@@ -480,6 +480,10 @@ Actions (action field):
   file            - file system action; file_action MUST be list/search/read/write/copy/move/delete, path MUST be the full path
   none            - nothing useful to do this turn
 
+IMPORTANT: For ANY task involving files (read, write, copy, move, delete, search, list),
+use the 'file' action. Do NOT try to open a text editor or use type/keys for file tasks.
+File tasks are done with one 'file' action, then finish.
+
 Turn shapes (copy the shape, fill the field; an empty field means the turn is rejected):
   read a titled window : {"thought":"<why>","answer":"","done":false,"action":"window","title":"<exact title>"}
   read screen/working  : {"thought":"<why>","answer":"","done":false,"action":"see"}
@@ -572,8 +576,9 @@ function Invoke-AgentWorker([string]$id) {
     $verifiedText = ''
     $duplicateBlocked = 0
     $noneNoAnswer = 0
-    $readNudges = 0
-    $consecReads = 0
+$readNudges = 0
+$consecReads = 0
+$fileNudges = 0
     # Screen cache: the eyes re-read the window every turn, but when the last
     # action was itself a read and nothing mutated since, the cached OCR is
     # still true. Reusing it skips one OCR per turn. Explicit 'see' actions
@@ -742,8 +747,13 @@ if ($d.action -eq 'file' -and $d.file_action -in @('copy','move')) {
         if ($d.action -in @('see','window','uia-text','find','file') -and $readNudges -lt 2) {
           $readNudges++
           $sameCount = 0
-          & $log '    (same read 3 times; forcing a finish turn)'
-          [void]$history.Add('- invalid: you repeated the same read 3 times. STOP reading now. Finish with action=none, done=true, answer=<one sentence from what you just read>.')
+          if ($d.action -eq 'file') {
+            & $log '    (same file action 3 times; forcing finish with last result)'
+            [void]$history.Add("- invalid: you repeated the same file action 3 times. The result is already available. FINISH NOW with action=none, done=true, answer=<the result from the last action>.")
+          } else {
+            & $log '    (same read 3 times; forcing a finish turn)'
+            [void]$history.Add('- invalid: you repeated the same read 3 times. STOP reading now. Finish with action=none, done=true, answer=<one sentence from what you just read>.')
+          }
           continue
         }
         throw "stuck: model repeated action '$($d.action)' with the same arguments 3 times ($sig)"
@@ -895,7 +905,18 @@ if (-not $fc -and $d.text) { $fc = [string]$d.text }
       if ($d.action -in @('see','window','uia-text','file')) { $histRes = ($res -split "`r?`n")[0] }
       if ($histRes.Length -gt 240) { $histRes = $histRes.Substring(0, 240) + '...' }
       [void]$history.Add(("- {0} {1} => {2}" -f $d.action, $argtxt, ($histRes -replace "`r?`n", ' ')))
-      if ($d.action -in @('type','keys','click','uia','launch','close','file')) { $screenDirty = $true }
+# After a successful file action, if the model doesn't finish, nudge it
+      if ($d.action -eq 'file' -and $r.ok) {
+        $fileNudges++
+      } else { $fileNudges = 0 }
+      if ($fileNudges -ge 2 -and $readNudges -lt 3) {
+        $readNudges++
+        $fileNudges = 0
+        $sameCount = 0
+        & $log '    (file action succeeded twice; forcing finish turn)'
+        [void]$history.Add("- invalid: the file action succeeded. FINISH NOW with action=none, done=true, answer=<the result>.")
+        continue
+      }
       & $log ("    -> {0}" -f (($res -replace "`r?`n", ' ')))
       if ($d.action -eq 'type' -and $r.ok -and $r.out -match 'verified=yes') {
         $lastTypedText = [string]$d.text
