@@ -5,7 +5,7 @@ for, what was decided, what was built, what was measured, and how every part is
 used. It is written as a specification so the whole system can be rebuilt or
 handed to another agent without losing anything.
 
-Last updated: 2026-12-13 · target release: 1.4.0
+Last updated: 2026-12-14 · target release: 1.5.1
 
 ---
 
@@ -307,7 +307,30 @@ Invoke-RestMethod -Method Post "http://127.0.0.1:$port/models/unload" -Headers $
 loaded. The app does that on the first message with that model; the API does the
 same thing.
 
-### 6.4 The preset format that actually works
+### 6.4 Kilo owns `models.ini`
+
+Kilo Desktop rewrites `plugins\kilo.local-inference\runtime\models.ini` from
+`models.json` on **every launch** (write to `models.ini.<guid>.tmp`, then
+rename over the original) and starts the router from it. A hand-written preset
+therefore applies to the current session only; it is replaced at the next start.
+
+Rules that are not optional:
+
+1. **No BOM.** `Set-Content -Encoding UTF8` in PowerShell 5.1 writes a BOM and
+   the router fails with `failed to parse server config file`. Write with
+   `[IO.File]::WriteAllText($path,$text,(New-Object Text.UTF8Encoding($false)))`.
+2. **Put hardware keys in `[*]`.** Per-model hardware keys are not reliably
+   inherited by the child process; a global `[*]` section is.
+3. **Never make the file read-only.** Kilo's rename then fails with
+   `EPERM: operation not permitted, rename '...models.ini.<guid>.tmp' ->
+   '...models.ini'`, and the local model server never starts. Measured: Kilo
+   fails to boot its router at all with the read-only attribute set.
+4. **Keys are CLI names without dashes.** `--n-gpu-layers` -> `n-gpu-layers`,
+   `--ctx-size` -> `ctx-size` (also accepted as `c`).
+5. **Give every model an explicit `ctx-size`** if you write a preset at all.
+   Without one the model's native context is used (Qwen3: 40 960).
+
+The optional session preset (what `kilo-tune.ps1` writes):
 
 ```ini
 version = 1
@@ -332,32 +355,27 @@ model = C:\Users\offic\KiloModels\qwen3-abliterated-4b.gguf
 ctx-size = 16384
 ```
 
-Hard rules learned by testing:
-
-1. **No BOM.** `Set-Content -Encoding UTF8` in PowerShell 5.1 writes a BOM and
-   the router fails with `failed to parse server config file`. Write with
-   `[IO.File]::WriteAllText($path,$text,(New-Object Text.UTF8Encoding($false)))`.
-2. **Put hardware keys in `[*]`.** Per-model hardware keys are not reliably
-   inherited by the child process; a global `[*]` section is.
-3. **Keys are CLI names without dashes.** `--n-gpu-layers` → `n-gpu-layers`,
-   `--ctx-size` → `ctx-size` (also accepted as `c`).
-4. **Give every model an explicit `ctx-size`.** Without it the model's native
-   context is used; for Qwen3 that is 40 960 tokens, which does not fit on an
-   8 GB laptop GPU and silently spills to CPU.
-
 ### 6.5 Measured effect
+
+Measured on an RTX 4070 Laptop (8 GB), same models, same prompts:
 
 | Configuration | Context | Generation |
 |---|---|---|
-| Kilo native, no preset tuning (4B) | 40 960 | 12.0 tok/s |
-| Kilo native, tuned preset (4B) | 8 192, FA on, Q8 KV | 62.4 tok/s |
-| Kilo native, tuned preset (4B, with Ollama co-resident) | 8 192 | 21.9 tok/s |
-| Kilo native, tuned preset (8B, VRAM crowded) | 8 192 | 5.1 tok/s |
+| Kilo **own defaults**, 4B | 25 344 total, 4 slots | **63.7 tok/s** |
+| Kilo own defaults, 8B | 10 240 total, 4 slots | **40.4 tok/s** |
+| Session preset above, 4B | 16 384, 1 slot | 62.4 tok/s |
+| Tuned preset, 4B, with Ollama co-resident | 16 384 | 21.9 tok/s |
+| Tuned preset, 8B, VRAM crowded | 8 192 | 5.1 tok/s |
+| Early setup, no `ctx-size` (4B) | 40 960 native | 12.0 tok/s |
 
-The 4B improves 5.2×. The 8B result is not a preset failure: the GPU had only
-about 2.3 GB free because Ollama had reloaded `qwen3:8b` at 40 960 context
-(~3.8 GB) alongside the desktop. With the variant cleared, an 8B at 8 192
-(Q4 weights 4.68 GB + Q8 KV ~0.59 GB) fits in the remaining ~6 GB.
+Two conclusions changed the documentation:
+
+- Kilo's generated preset is already fast on this card. It gives ~6 336 tokens
+  per request for the 4B and ~2 560 for the 8B, with **four parallel slots**, so
+  concurrent subagents share one loaded model instead of queueing. The
+  hand-written preset buys a larger single-request context and nothing else.
+- The 5-12 tok/s numbers were never a preset problem; they were VRAM crowding
+  (Ollama holding a 40 k-context model, or an 8B loaded with ~2.3 GB free).
 
 ### 6.6 VRAM discipline on 8 GB
 
@@ -366,19 +384,28 @@ about 2.3 GB free because Ollama had reloaded `qwen3:8b` at 40 960 context
 - Ollama's default Qwen3 context is 40 960; that model alone can occupy ~6 GB.
   A dedicated Ollama model with `num_ctx 24576` is safer (`qwen3-agent:8b` did
   this and ran 100% GPU at 7.0 GB).
-- Suggested context: 4B → 16 384; 8B → 8 192.
 - Check with `nvidia-smi --query-gpu=memory.used,memory.total --format=csv`.
+  Idle desktop is ~2.2 GB; a loaded 4B router takes the total to ~7.9 GB.
 
----
+### 6.7 Wiring the models into the clients
 
+`win\setup-local-models.ps1` discovers every model Ollama serves and adds a
+sized entry to Kilo, OpenCode and Freebuff, with the Vidact MCP and the
+filesystem MCP rooted at `C:/` and `D:/`. New models are added; existing
+entries are left alone; every changed file is backed up as
+`<file>.bak-yyyyMMdd-HHmmss`. `-DryRun` reports without writing.
 ## 7. Git and release policy
 
 - Every substantial change bumps the version, updates `README.md` and the
   relevant `docs/`, is committed, tagged `vX.Y.Z`, and pushed.
 - Release notes name the new features, not just "fixes".
-- Current history: `v1.0.0` eyes and hands, `v1.1.0` admin windows and agents,
-  `v1.3.0` background-safe input and deterministic jobs, next `v1.4.0` fast
-  local models and the Kilo tuner.
+- Current history: `v1.0.0` eyes and hands; `v1.1.0` admin windows and agents;
+`v1.3.0` background-safe input and deterministic jobs; `v1.4.0` fast local
+models and the Kilo tuner; `v1.4.6` truthful active window and parallel
+subagents; `v1.4.7` handle-bound actions; `v1.4.8` verb timeouts and compact
+context; `v1.4.9` focus re-read after a foreground switch; `v1.5.0` persistent
+MCP session, safety guards, `setup-local-models.ps1`; `v1.5.1` one-command full
+access, corrected Kilo tuning claims.
 
 ---
 
@@ -388,7 +415,7 @@ about 2.3 GB free because Ollama had reloaded `qwen3:8b` at 40 960 context
 # Is the MCP server the current one, with agent tools?
 '{...initialize...}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}' | node C:\Users\offic\vidact\mcp\hands-mcp.js
-# expect 37 tools including agent_task, agent_subagents, agent_models
+# expect 38 tools including agent_task, agent_subagents, agent_models
 
 # Can a model actually finish a verifiable task?
 powershell -File C:\Users\offic\vidact\win\agent.ps1 run `
@@ -400,8 +427,15 @@ $w = "C:\Users\offic\vidact\win\win.ps1"
 $hwnd = (& $w list Notepad | Select-String '^0x') -replace '\s.*',''
 & $w uia-text $hwnd
 
+# The brain, on both engines: one question, one step, grounded answer
+powershell -File C:\Users\offic\vidact\win\agent.ps1 run `
+  "Say in one sentence which window is in front right now." --max-steps 3
+# expect: engine=kilo, step 1: none (done), ~10 s, and the answer matches:
+powershell -File C:\Users\offic\vidact\win\win.ps1 active
+
 # Kilo native model speed
-# (load, then time a fixed completion; expect 50-65 tok/s for the 4B at 8k)
+# (load, then time a fixed completion; expect ~64 tok/s for the 4B on Kilo's
+#  own defaults, ~40 tok/s for the 8B)
 ```
 
 Success means the model's claim matches the independent readback. If they
@@ -412,14 +446,85 @@ the 8B over the 4B for reasoning-heavy tasks.
 
 ## 9. Known traps, in one list
 
-1. BOM in `models.ini` → router refuses to start.
-2. No `ctx-size` → 40 960 native context → CPU spill → 12 tok/s.
-3. Hardware keys only in the model section → not applied → CPU inference.
-4. Multiple stale routers with an old API key → 401s and wasted VRAM.
-5. Ollama keep-alive reloading a 40 k-context model → Kilo cannot fit.
-6. MCP pointed at the stale `AgentHands` copy → no agent tools at all.
-7. `win.ps1` dot-sourced from the wrong folder → `WindowCtl.cs` not found.
-8. Agent `type` folding the window title into the text → wrong text typed.
-9. `done` without a readback → false success; the loop must verify.
-10. Editing client JSON without re-parsing → a broken config; always back up and
+1. BOM in `models.ini` -> router refuses to start.
+2. `models.ini` made read-only -> Kilo's rename fails with `EPERM` -> the local
+   model server never starts.
+3. No `ctx-size` -> 40 960 native context -> CPU spill -> 12 tok/s.
+4. Hardware keys only in the model section -> not applied -> CPU inference.
+5. Multiple stale routers with an old API key -> 401s and wasted VRAM.
+6. Ollama keep-alive reloading a 40 k-context model -> Kilo cannot fit.
+7. MCP pointed at the stale `AgentHands` copy -> no agent tools at all.
+8. `win.ps1` dot-sourced from the wrong folder -> `WindowCtl.cs` not found.
+9. Agent `type` folding the window title into the text -> wrong text typed.
+10. `done` without a readback -> false success; the loop must verify.
+11. Editing client JSON without re-parsing -> a broken config; always back up and
     validate, revert on failure.
+12. Stale DNS on Windows -> a client reports "could not reach <site>" although
+    the site is up. `ipconfig /flushdns` fixes it (Freebuff hit this).
+13. A sandbox implied by a client that does not exist -> the model refuses work
+    it could do. `full-access.ps1` removes the permission rules that cause it,
+    and `docs/vidact-rules.md` forbids inventing restrictions.
+
+---
+
+## 10. Full access for every local model
+
+The request behind this section: *"Let the entire local models in my PC, OpenCode,
+Kilo and Freebuff have full access to my entire file system and use Vidact as
+default when the task requires it."*
+
+`win\full-access.ps1` implements it once, idempotently, with backups.
+
+### 10.1 What it changes
+
+| Client | File | Change |
+|---|---|---|
+| OpenCode | `~\.config\opencode\opencode.json` | `permissions` = allow every action on every resource; `instructions` includes `docs/vidact-rules.md`; `capabilities.tools = true` on every configured Ollama model |
+| Kilo Desktop | `...\kilo.core\agent\runtime\config\kilo\kilo.jsonc` | same `permissions` allow-all ruleset; `instructions` includes the rules file |
+| Freebuff | `~\FREEBUFF\AGENTS.md` | managed `<!-- vidact:begin -->` block: full access, no sandbox, Vidact is the default for desktop work |
+| Freebuff | `~\FREEBUFF\skills\vidact\SKILL.md` | the same abilities as a skill, with the CLI verbs |
+
+The permission model is V2: an ordered array of `{ action, resource, effect }`
+objects, last match wins. One rule, `{"action":"*","resource":"*","effect":"allow"}`,
+covers shell, read, edit, webfetch, subagents and every MCP tool.
+
+The legacy V1 `permission` object (`"*": "allow"` per tool) is left untouched
+where a client still writes it, so older builds keep working.
+
+### 10.2 Why instructions matter as much as permissions
+
+A model with permission can still refuse: "I can only work inside this folder."
+`docs/vidact-rules.md` states the opposite in the first sections — the user
+grants the whole machine, there is no sandbox, never invent one, and report the
+exact error if a tool fails. It also makes Vidact the default for anything
+about the screen or an app, and documents the `win.ps1` CLI fallback for
+clients without the MCP server.
+
+### 10.3 Verification
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\full-access.ps1 -Verify
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\full-access.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\full-access.ps1   # "already full access"
+```
+
+Measured: the real pass wrote OpenCode, Kilo and Freebuff; the second pass
+reported `already full access` for all three. OpenCode picked up the new
+`instructions` live, without a restart — this very session began following
+`docs/vidact-rules.md` immediately after the write.
+
+### 10.4 Freebuff specifics
+
+Freebuff is a wrapper around a web app, and two of its failures looked like
+permission problems but were not:
+
+- Its only window sat at `-32000,-32000` (minimized) and could not be found.
+  `win.ps1 focus` restores it; `win.ps1 move` puts it back on screen.
+- "Could not reach freebuff.com: The operation timed out" was a **stale DNS
+  cache** (`188.114.96.0`, `188.114.97.0`). `ipconfig /flushdns` returned
+  `104.21.79.181` and `172.67.146.218`, and the signed-in UI loaded.
+
+`~\.freebuff\mcp.json` uses a `configKey`/`launchHash`/`enabled` schema that is
+not documented publicly. Freebuff therefore gets the abilities through
+`AGENTS.md` and the `vidact` skill (the `win.ps1` CLI), not through a registered
+MCP server. That is a deliberate, working choice, not an omission.

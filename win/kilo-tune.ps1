@@ -1,11 +1,11 @@
-# kilo-tune.ps1 - make Kilo Desktop's bundled llama-server fast, permanently.
+# kilo-tune.ps1 - inspect, measure or session-tune Kilo's local model server.
 #
-# Why this exists: Kilo registers a GGUF but starts its child llama-server with
-# no context size and no GPU setting. llama.cpp then uses the model's native
-# context (Qwen3 = 40 960 tokens). On an 8 GB card the KV cache alone is ~6 GB,
-# the model spills to CPU, and generation drops to ~12 tok/s. The preset below
-# gives every model full GPU offload, flash attention, a quantised KV cache and
-# a context that fits.
+# Kilo Desktop OWNS runtime\models.ini: on every launch it writes that file from
+# models.json and starts the router from it. A tuned preset therefore lasts only
+# until Kilo's next start. Measured on this card, Kilo's own generated preset is
+# already fast: ~64 tok/s for the 4B and ~40 tok/s for the 8B, with four
+# parallel request slots. Writing the preset below is optional: it buys a larger
+# per-request context (16 384 for the 4B, 8 192 for the 8B) at one slot.
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\kilo-tune.ps1
@@ -100,6 +100,10 @@ if ($first[0] -eq 0xEF -and $first[1] -eq 0xBB -and $first[2] -eq 0xBF) {
 Write-Host ""
 Write-Host "Wrote $ini" -ForegroundColor Green
 $rows | Format-Table name, id, GB, ctx -AutoSize | Out-String | Write-Host
+Write-Host "Note: Kilo rewrites models.ini from models.json when it starts, so this" -ForegroundColor Yellow
+Write-Host "      preset applies to the current Kilo session only." -ForegroundColor Yellow
+Write-Host "      Do not make the file read-only: Kilo's rename then fails with EPERM" -ForegroundColor Yellow
+Write-Host "      and the local model server never starts." -ForegroundColor Yellow
 
 # ---------------------------------------------------------------- clean routers
 function Stop-StaleRouters {
@@ -129,6 +133,8 @@ if ($CleanStale) {
 
 if ($RestartKilo) {
     Write-Host "Restarting Kilo Desktop..."
+    Write-Host "The restart discards the preset just written: Kilo regenerates" -ForegroundColor Yellow
+    Write-Host "models.ini from models.json and starts the router with its defaults." -ForegroundColor Yellow
     # Routers outlive the app window, so kill them by name or the restarted app
     # keeps talking to a router that read the old preset (and the old API key).
     Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue |

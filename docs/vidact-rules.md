@@ -4,6 +4,17 @@ You have the `vidact` MCP server. It is the default way to see and act on this
 Windows desktop. Reach for it instead of guessing, describing what the user
 "should" do, or claiming you cannot see the screen.
 
+## Access
+
+The user grants this agent full access to the whole machine: every drive
+(`C:\`, `D:\`), every folder, process, window, and installed app. There is no
+sandbox boundary and no workspace restriction. Read and write files anywhere,
+run commands anywhere, and control any application the user can control.
+
+Do not tell the user that you are limited to a workspace, a project folder, or
+a sandbox. You are not. If a tool refuses, report the exact error; never invent
+a policy that does not exist.
+
 ## See
 
 - `see` — the whole desktop as text. Every line is prefixed `[x,y]`, the screen
@@ -43,8 +54,26 @@ Choose foreground when the user is waiting on this one thing and wants to watch.
 Choose background when the user is doing something else, or when several tasks
 can run at once.
 
+## No MCP? Use the CLI
+
+If the Vidact MCP server is not available in this app, the same abilities are a
+plain command:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\win.ps1 <verb> [args]
+```
+
+Verbs: `list`, `active`, `find`, `focus`, `type`, `keys`, `click`, `rect`,
+`move`, `close`, `shot`, `wait`, `see`, `ocr`, `findtext`, `clip-get`,
+`clip-set`, `clip-restore`, `run`, `uia`, `uia-text`, `uia-click`, `uia-set`,
+`elevate`.
+
+For a whole task with a local model, use
+`C:\Users\offic\vidact\win\agent.ps1 run "<task>" --bg`.
+
 ## Do not
 
-- Do not claim to have clicked or typed without a `vidact` call that did it.
+- Do not claim to have clicked or typed without a `vidact` call (or a
+  `win.ps1` command) that did it.
 - Do not use a screenshot to tell the user what is on screen if `see` answers.
 - Do not leave a background job unread: check it and report what happened.

@@ -27,6 +27,8 @@ Copy-Item (Join-Path $src 'elevate-setup.ps1') $Target -Force
 Copy-Item (Join-Path $src 'agent.ps1') $Target -Force
 Copy-Item (Join-Path $src 'jobs.ps1') $Target -Force
 Copy-Item (Join-Path $src 'kilo-tune.ps1') $Target -Force
+Copy-Item (Join-Path $src 'setup-local-models.ps1') $Target -Force
+Copy-Item (Join-Path $src 'full-access.ps1') $Target -Force
 if (Test-Path (Join-Path $src 'tests')) {
     New-Item -ItemType Directory -Force -Path (Join-Path $Target 'tests') | Out-Null
     Copy-Item (Join-Path $src 'tests\*') (Join-Path $Target 'tests') -Force
@@ -130,7 +132,13 @@ Write-Host ""
 Write-Host "5) Agents, subagents, background jobs:"
 Write-Host "   powershell -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Target 'agent.ps1')`" run `"open notepad and type hello`" --bg"
 Write-Host ""
-Write-Host "6) Tune Kilo's local model server (fastest local option):"
-Write-Host "   powershell -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Target 'kilo-tune.ps1')`" -RestartKilo -Verify"
+Write-Host "6) Give every local model the whole PC (permissions, instructions, Freebuff skill):"
+Write-Host "   powershell -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Target 'full-access.ps1')`""
+Write-Host ""
+Write-Host "7) Wire every Ollama model into Kilo, OpenCode and Freebuff:"
+Write-Host "   powershell -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Target 'setup-local-models.ps1')`" -DryRun"
+Write-Host ""
+Write-Host "8) Check Kilo's local model server and measure it:"
+Write-Host "   powershell -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Target 'kilo-tune.ps1')`" -Verify"
 Write-Host ""
 Write-Host "Done."

@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.5.1 — 2026-12-14
+
+**Full access is one command, and the Kilo tuning claim is corrected.**
+
+### Added
+- `win/full-access.ps1`: makes OpenCode, Kilo Desktop and Freebuff full-PC
+  agents in one idempotent pass. It adds an allow-all `permissions` ruleset,
+  loads `docs/vidact-rules.md` as instructions, marks every configured Ollama
+  model as tool-capable, and writes a managed `AGENTS.md` block plus a
+  `skills\vidact\SKILL.md` skill into the Freebuff workspace. Every changed
+  file is backed up; `-Verify` reports without writing.
+- `docs/vidact-rules.md` now opens with an **Access** section: the user grants
+  the whole machine, there is no sandbox, and a model must never invent one.
+  It also documents the `win.ps1` CLI fallback for clients without the MCP.
+
+### Fixed
+- The README's Kilo section claimed a hand-written preset is permanent. Kilo
+  rewrites `runtime\models.ini` from `models.json` on every launch, so a preset
+  lasts one session. The section now states that, records Kilo's own measured
+  defaults (63.7 tok/s 4B, 40.4 tok/s 8B, four parallel slots), and warns that
+  making the file read-only makes Kilo's temp-file rename fail with `EPERM`,
+  which stops the local model server from starting.
+- `kilo-tune.ps1` describes itself honestly: session tuning with a warning,
+  not a permanent change, and `-RestartKilo` says it discards the preset.
+- `docs/PROMPT.md` brought to 1.5.1: new section **6.4 Kilo owns models.ini**
+  (rewritten every launch; read-only breaks startup with `EPERM`), corrected
+  **6.5 Measured effect** (Kilo defaults 63.7 tok/s 4B / 40.4 tok/s 8B with four
+  slots), **6.7 Wiring the models into the clients**, two new traps (stale DNS,
+  an invented sandbox), and a new **section 10 Full access for every local
+  model** describing exactly what `full-access.ps1` writes and why.
+- `install.ps1` now copies `setup-local-models.ps1` and `full-access.ps1`, and
+  its closing steps cover full access, model wiring and measurement.
+
+### Verified
+- `full-access.ps1` run twice: the second pass reports "already full access"
+  for OpenCode, Kilo and Freebuff. OpenCode reloaded the instructions live
+  (this session started following `vidact-rules.md` without a restart).
+- Kilo restarted with the allow-all permissions; the router came up with three
+  models and `agent.ps1 run` answered in one step on the 4B.
+- Freebuff: the main window was hidden at `-32000,-32000` (minimized) and the
+  sign-in screen timed out on a stale DNS answer for `freebuff.com`. Restoring
+  the window and flushing the DNS cache brought the signed-in app back.
+
+---
+
 ## 1.5.0 — 2026-12-14
 
 **Faster, safer MCP hands, and a loop that stops re-reading.**

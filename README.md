@@ -1,6 +1,6 @@
 # Vidact
 
-**Version 1.5.0** · [CHANGELOG.md](CHANGELOG.md)
+**Version 1.5.1** · [CHANGELOG.md](CHANGELOG.md)
 
 **Eyes and hands for any Windows app.** See what a window shows, read it, click
 it, type into it, and let background agents do long jobs without taking over
@@ -186,46 +186,33 @@ same runner.
 ## Local models in Kilo: native and fast
 
 Kilo Desktop has its own local model server (a bundled llama.cpp router). Vidact
-registers your GGUFs there directly — no Ollama in the path — and gives the
-router a preset that fits the card.
+registers your GGUFs there directly — no Ollama in the path — and the router
+launches them with full GPU offload.
 
-The default Kilo launch has no context size, so llama.cpp uses the model's
-native 40 960 tokens. On an 8 GB laptop GPU the KV cache alone is ~6 GB, the
-model spills to CPU, and generation falls to ~12 tok/s. The preset fixes it:
+Kilo **owns** `runtime\models.ini`. On every launch it writes that file from
+`models.json` and starts the router from it, so a hand-written preset survives
+only until the next Kilo start. Kilo's own defaults are already fast on this
+card:
 
-```ini
-version = 1
-[*]
-n-gpu-layers = 99
-flash-attn = on
-cache-type-k = q8_0
-cache-type-v = q8_0
-batch-size = 2048
-ubatch-size = 512
-parallel = 1
-temp = 0.2
-reasoning = off
-```
+| Model | Router context | Measured |
+|---|---|---|
+| Qwen3 4B | 25 344 total, 4 slots | **63.7 tok/s** |
+| Qwen3 8B | 10 240 total, 4 slots | **40.4 tok/s** |
 
-Measured on an RTX 4070 Laptop (8 GB), same model, same prompt:
+Four request slots also let parallel subagents share the loaded model instead
+of waiting for a lease.
 
-| Model | Context | Before | After |
-|---|---|---|---|
-| Qwen3 4B | 16 384 | 12 tok/s | **61 tok/s** |
-| Qwen3 8B | 8 192 | - | **39 tok/s** (37/37 layers on GPU) |
+`kilo-tune.ps1` can still write an optional preset — larger per-request context
+(16 384 for the 4B, 8 192 for the 8B) with one slot — and verifies the router.
+Treat it as session tuning: Kilo replaces the file on its next start.
 
-Apply it, and verify, with one command:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\win\kilo-tune.ps1 -Verify
-# restart Kilo too:
-powershell -NoProfile -ExecutionPolicy Bypass -File .\win\kilo-tune.ps1 -RestartKilo -Verify
-```
-
-Rules the script enforces because they are not optional:
+Rules worth knowing:
 
 - Write `models.ini` **without a BOM**; a BOM makes the router fail to parse it.
 - Put hardware keys in `[*]`; per-model hardware keys are not reliably inherited.
+- Never protect a preset by making `models.ini` read-only: Kilo writes a temp
+  file and renames it over the original, and a read-only target makes the
+  rename fail with `EPERM`, so the local server never starts.
 - One model resident at a time on 8 GB. Free Ollama first: `ollama ps`,
   `ollama stop <model>`.
 
@@ -233,6 +220,28 @@ Register a GGUF natively by adding it to
 `%APPDATA%\Kilo Desktop\plugins\kilo.local-inference\models.json`; a hardlink to
 Ollama's blob costs no extra disk. Loading is on demand through
 `POST /models/load` on the router port.
+
+## Full access for every local model
+
+`full-access.ps1` makes OpenCode, Kilo Desktop and Freebuff full-PC agents:
+
+- allow every action on every resource (`permissions` ruleset),
+- load `docs/vidact-rules.md` as instructions, so Vidact is the default for
+  desktop work,
+- mark every configured Ollama model as tool-capable,
+- add a managed `AGENTS.md` block and a `skills\vidact\SKILL.md` skill to the
+  Freebuff workspace.
+
+It is idempotent, backs up every file it changes, and `-Verify` shows what it
+would do without writing. `setup-local-models.ps1` is the companion that wires
+each Ollama model itself into the three clients. Together they are the whole
+"no sandbox, use Vidact" setup:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\full-access.ps1 -Verify
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\full-access.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\setup-local-models.ps1 -DryRun
+```
 
 ## Requirements
 
@@ -272,7 +281,9 @@ folder to your `PATH`, then the examples below work as written.
 | `win.ps1` | the verbs, the guard, the OCR and UI Automation helpers, session mode |
 | `WindowCtl.cs` | Win32 calls: list, focus, type, keys, click, capture, OCR capture |
 | `agent.ps1` | agents, subagents, background jobs, job control |
-| `kilo-tune.ps1` | tune Kilo's native local model server: preset, orphan cleanup, verify |
+| `kilo-tune.ps1` | inspect or session-tune Kilo's native local model server, verify the router |
+| `setup-local-models.ps1` | wire every Ollama model into Kilo, OpenCode and Freebuff |
+| `full-access.ps1` | allow-all permissions, Vidact instructions, Freebuff skill |
 | `jobs.ps1` | deterministic verb-step jobs: foreground/background, parallel subagents |
 | `app-demo.ps1` | the Explorer and Notepad demos |
 | `selftest.ps1` | 19 checks on real windows |
