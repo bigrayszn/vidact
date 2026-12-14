@@ -350,7 +350,7 @@ function Invoke-Chat([string]$engine, [string]$model, [string]$system, [string]$
       title = @{ type = 'string' }
       ms = @{ type = 'integer' }
     }
-    required = @('thought','done','action')
+    required = @('thought','done','action','answer')
   }
   if ($engine -eq 'kilo') {
     $ep = Get-KiloEndpoint
@@ -428,16 +428,25 @@ function Set-ModelField($obj, [string]$name, $value) {
   else { $obj | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force }
 }
 
+# A reply that carries a thought or an answer but omits `action` is a finish
+# with the action left blank, not broken JSON. Default it (and `done`) here so
+# the loop's none/done handling sees one consistent shape.
+function Complete-ModelTurn($d) {
+  if (-not $d.PSObject.Properties['action']) { Set-ModelField $d 'action' 'none' }
+  if (-not $d.PSObject.Properties['done']) { Set-ModelField $d 'done' $false }
+  return $d
+}
+
 # One model turn. A reply that does not parse gets one short retry, then a hard
 # failure. It never becomes a result: broken JSON must not look like success.
 function Invoke-Model([string]$engine, [string]$model, [string]$system, [string]$user) {
   $txt = Invoke-Chat $engine $model $system $user
   $d = ConvertFrom-ModelText $txt
-  if ($d -and $d.PSObject.Properties['action']) { return $d }
-  $nudge = $user + "`n`nAnswer at once. Compact JSON only. thought: at most 15 words. Populate the field your action needs (title/word/text/key); never leave it empty."
+  if ($d -and ($d.PSObject.Properties['action'] -or $d.PSObject.Properties['thought'] -or $d.PSObject.Properties['answer'])) { return (Complete-ModelTurn $d) }
+  $nudge = $user + "`n`nAnswer at once. Compact JSON only. thought: at most 15 words. Populate the field your action needs (title/word/text/key); never leave it empty. If you are finished, use action=none, done=true and put the one result sentence in answer."
   $txt2 = Invoke-Chat $engine $model $system $nudge
   $d = ConvertFrom-ModelText $txt2
-  if ($d -and $d.PSObject.Properties['action']) { return $d }
+  if ($d -and ($d.PSObject.Properties['action'] -or $d.PSObject.Properties['thought'] -or $d.PSObject.Properties['answer'])) { return (Complete-ModelTurn $d) }
   $shown = if ($txt2) { $txt2 } else { $txt }
   if ($shown.Length -gt 160) { $shown = $shown.Substring(0, 160) + '...' }
   throw "model returned no usable JSON: $shown"
@@ -465,23 +474,41 @@ Actions (action field):
   close           - close the working window
   none            - nothing useful to do this turn
 
+Turn shapes (copy the shape, fill the field; an empty field means the turn is rejected):
+  read a titled window : {"thought":"<why>","answer":"","done":false,"action":"window","title":"<exact title>"}
+  read screen/working  : {"thought":"<why>","answer":"","done":false,"action":"see"}
+  type into window     : {"thought":"<why>","answer":"","done":false,"action":"type","text":"<exact text>"}
+  press keys           : {"thought":"<why>","answer":"","done":false,"action":"keys","key":"<e.g. ctrl+s>"}
+  find/click by phrase : {"thought":"<why>","answer":"","done":false,"action":"click","word":"<exact phrase>"}
+  finish               : {"thought":"<why>","answer":"<one verified sentence>","done":true,"action":"none"}
+
+First, bind the working window: if the task names a window and none is bound
+yet, your first action must be 'window' with that exact title. type/keys/uia/
+close with no bound window are refused. If a launched file opens a blank
+Untitled window, bind the window titled with the file name instead.
+
 The working window is the last one you read with 'window', 'see', 'find' or 'click'.
 Do that first, then type, keys, uia and close land in it.
 A successful 'window' read already made the window the working window. Do not
 repeat 'window' for the same title; act next (type/keys/click/uia), then verify.
 Never leave the field your action needs empty. If an action returns screen text
 for the wrong window, use 'window' again with the exact title from the task.
-type adds text at the cursor. Do not type the same text twice.
+type adds text at the cursor. Do not type the same text twice. After a
+verified type the loop reads the window back for you in the same turn; if the
+result shows the text present, finish instead of asking to read again.
 When the task gives exact text to type, copy it character for character. Never
 "correct" a version number, name or filename from memory.
 find and click look in the working window when one is set.
 Finish: set done=true and put ONE short verified result sentence in answer.
+thought is a private scratchpad; nobody reads it as a result. The moment you
+know the answer, copy it into answer. A reply with done=true or action=none
+and an empty answer is rejected and you are asked again.
 Keep thought short (at most 15 words). Never copy the screen into thought or answer.
 Set done=true only when the task is verified complete (you saw the result on screen).
-On the final turn use action=none, done=true, and answer=<what was verified>.
+On the final turn use exactly: {"action":"none","done":true,"answer":"<one concrete verified sentence>"}.
 If the task only asks you to read or report something, finish on the very next
-turn after reading: action=none, done=true, answer=<the sentence>. Put the result
-in answer, never only in thought.
+turn after reading with that exact shape. Read-only answers belong in answer,
+never only in thought.
 If you are still working, set done=false and give one action.
 Be literal: open the thing, click the thing, type the thing, then read the same
 window back with see/window/uia-text and finish only if the result is visible.
@@ -512,7 +539,7 @@ function Invoke-AgentWorker([string]$id) {
     # Read-only tasks are answered from what is already on screen; a small model
     # often puts that sentence in `thought` and leaves `answer` empty. Knowing
     # the task is read-only lets the loop accept it instead of looping.
-    $readOnlyTask = [bool]([string]$meta.task -match '^\s*(read|say|list|which|what|who|where|when|count|name|tell|describe|report|check|identify|is |are |does |do |how many)')
+    $readOnlyTask = [bool]([string]$meta.task -match '\b(read|say|list|which|what|who|where|when|count|name|tell|describe|report|check|identify|find out|look at|show me|give me)\b')
     & $log "[$id] engine=$engine model=$model max-steps=$maxSteps"
     # Background jobs deliver type/keys/click through win.ps1 --bg (posted
     # messages): the worker is hidden AND the target windows are never focused.
@@ -530,13 +557,29 @@ function Invoke-AgentWorker([string]$id) {
     $verifiedText = ''
     $duplicateBlocked = 0
     $noneNoAnswer = 0
+    $readNudges = 0
+    $consecReads = 0
+    # Screen cache: the eyes re-read the window every turn, but when the last
+    # action was itself a read and nothing mutated since, the cached OCR is
+    # still true. Reusing it skips one OCR per turn. Explicit 'see' actions
+    # always read fresh; mutations (and a changed working window) invalidate.
+    $screenCache = ''
+    $screenCacheKey = ''
+    $screenDirty = $true
     for ($step = 1; $step -le $maxSteps; $step++) {
-      $screen = Get-ScreenContext $title $workHwnd
-      if ($workHwnd -and $screen -like 'SCREEN: (unavailable*') {
-        # The working window was closed or replaced. Forget the dead handle and
-        # look at the desktop instead of repeating an impossible read.
-        $workHwnd = ''; $title = ''
-        $screen = Get-ScreenContext '' ''
+      $sKey = "$workHwnd|$title"
+      if (-not $screenDirty -and $screenCache -and $screenCacheKey -eq $sKey) {
+        $screen = $screenCache
+      } else {
+        $screen = Get-ScreenContext $title $workHwnd
+        if ($workHwnd -and $screen -like 'SCREEN: (unavailable*') {
+          # The working window was closed or replaced. Forget the dead handle and
+          # look at the desktop instead of repeating an impossible read.
+          $workHwnd = ''; $title = ''
+          $screen = Get-ScreenContext '' ''
+          $sKey = "$workHwnd|$title"
+        }
+        $screenCache = $screen; $screenCacheKey = $sKey; $screenDirty = $false
       }
       $active = Get-ActiveTitle
       $activeLine = if ($active) { "ACTIVE WINDOW: $active`n`n" } else { '' }
@@ -554,31 +597,41 @@ function Invoke-AgentWorker([string]$id) {
 
       $ans = ''
       if ($d.PSObject.Properties['answer'] -and $d.answer) { $ans = ([string]$d.answer).Trim() }
+      $thoughtTxt = ''
+      if ($d.PSObject.Properties['thought'] -and $d.thought) { $thoughtTxt = ([string]$d.thought).Trim() }
+      # A result sentence hiding in `thought` counts only when it reads like a
+      # result (not "task complete" or "I will now...") and a read backs it.
+      # Small models put correct read-only answers there; accepting them when
+      # the last real action was a read stops pointless none-turn loops.
+      $thoughtConcrete = $false
+      if ($thoughtTxt) {
+        $tWords = @($thoughtTxt -split '\s+' | Where-Object { $_ })
+        $metaThought = ($thoughtTxt -match '^(i\s+)?(have\s+)?(completed|finished|done)\b') -or
+                       ($thoughtTxt -match '^(the\s+)?(task|it)\s+is\s+(complete|completed|done|finished)\b') -or
+                       ($thoughtTxt -match '^i\s+(will|need to|should|am going to)\b')
+        $thoughtConcrete = ($tWords.Count -ge 3) -and (-not $metaThought)
+      }
+      $actionEntries = @($history | Where-Object { $_ -match '^- (see|window|find|click|type|keys|wait|uia|uia-text|launch|close) ' })
+      $lastActionEntry = if ($actionEntries.Count) { $actionEntries[-1] } else { '' }
+      $lastWasRead = [bool]($lastActionEntry -match '^- (see|window|uia-text|find) ')
       if ($d.done) {
         if ($ans) { $finish = $ans; break }
-        if ($d.thought -and ([string]$d.thought).Trim()) { $finish = ([string]$d.thought).Trim(); break }
+        if ($thoughtConcrete -and ($lastWasRead -or $readOnlyTask -or $verifiedText)) {
+          $finish = $thoughtTxt
+          & $log '    (done with no answer; accepted the concrete thought as the result)'
+          break
+        }
         & $log '    (done with no answer; asking again)'
-        [void]$history.Add('- invalid: done=true but answer and thought were empty')
+        [void]$history.Add('- invalid: done=true but answer was empty. Put the one concrete result sentence in answer.')
         continue
       }
       if ($d.action -eq 'none') {
         if ($ans) { $finish = $ans; break }
-        # A small model often answers a read-only task in `thought` and forgets
-        # `answer`. If the last successful action was a read, its sentence IS the
-        # verified result; accepting it stops four pointless none-turns.
-        $lastRead = @($history | Where-Object { $_ -match '^- (see|window|uia-text) ' })[-1]
-        $lastAction = @($history | Select-Object -Last 1)[0]
-        if ($lastRead -and $lastAction -eq $lastRead -and $d.thought -and ([string]$d.thought).Trim()) {
-          $finish = ([string]$d.thought).Trim()
-          & $log '    (none with no answer; accepted the thought after a successful read)'
-          break
-        }
-        # Read-only task: the screen (and the ACTIVE WINDOW line) already holds
-        # the answer. Give one nudge to put it in `answer`; if the next none
-        # still carries it only in `thought`, that sentence is the result.
-        if ($readOnlyTask -and $noneNoAnswer -ge 1 -and $d.thought -and ([string]$d.thought).Trim()) {
-          $finish = ([string]$d.thought).Trim()
-          & $log '    (none with no answer; accepted the thought for a read-only task)'
+        # Read-only task answered straight from context (no action yet) counts
+        # too; otherwise give one nudge to move the sentence into `answer`.
+        if ($thoughtConcrete -and ($lastWasRead -or ($readOnlyTask -and ($noneNoAnswer -ge 1 -or -not $actionEntries.Count)))) {
+          $finish = $thoughtTxt
+          & $log '    (none with no answer; accepted the concrete thought after a read)'
           break
         }
         $noneNoAnswer++
@@ -600,6 +653,12 @@ function Invoke-AgentWorker([string]$id) {
       }
       if ($d.action -in @('find','click','uia') -and [string]::IsNullOrWhiteSpace([string]$d.word) -and -not [string]::IsNullOrWhiteSpace([string]$d.text)) { Set-ModelField $d 'word' $d.text }
       if ($d.action -eq 'launch' -and [string]::IsNullOrWhiteSpace([string]$d.text) -and -not [string]::IsNullOrWhiteSpace([string]$d.word)) { Set-ModelField $d 'text' $d.word }
+      # Tasks usually name the target ("window titled X"). If the model still
+      # left `title` blank, take it from the task instead of failing the turn.
+      if ($d.action -eq 'window' -and [string]::IsNullOrWhiteSpace([string]$d.title)) {
+        $tm = [regex]::Match([string]$meta.task, "(?i)(?:titled|called|named)\s+'?([^'\.,;]+)'?")
+        if ($tm.Success) { Set-ModelField $d 'title' $tm.Groups[1].Value.Trim() }
+      }
 
       # Conditional arguments are not in the JSON schema (it is shared by every
       # action), so enforce them here. An empty title used to become a bare
@@ -617,8 +676,8 @@ function Invoke-AgentWorker([string]$id) {
       if ($missing) {
         $invalidCount++
         & $log ("    invalid: action '{0}' requires {1}; not executed" -f $d.action, $missing)
-        [void]$history.Add(("- invalid: action '{0}' was missing {1}; supply $missing and try a different next action" -f $d.action, $missing))
-        if ($invalidCount -ge 2) { throw "model repeatedly omitted required '$missing' for action '$($d.action)'" }
+        [void]$history.Add(("- invalid: action '{0}' was NOT executed because {1} was empty. Next turn MUST repeat the action WITH {1} filled, e.g. action={0} {1}=<value>. Never leave the field your action needs empty." -f $d.action, $missing))
+        if ($invalidCount -ge 3) { throw "model repeatedly omitted required '$missing' for action '$($d.action)'" }
         continue
       }
       $invalidCount = 0
@@ -634,13 +693,59 @@ function Invoke-AgentWorker([string]$id) {
         }
       }
 
+      # Cross-verb read loop: a model that alternates see/uia-text never trips
+      # the exact-signature counter below, so count consecutive reads of any
+      # kind. After 3, the answer is already on screen: force a finish turn.
+      $isRead = $d.action -in @('see','window','uia-text','find','uia')
+      if ($isRead) { $consecReads++ } else { $consecReads = 0 }
+      if ($isRead -and $consecReads -ge 3) {
+        if ($readNudges -lt 3) {
+          $readNudges++
+          $consecReads = 0
+          $sameCount = 0
+          & $log '    (3 reads in a row; forcing a finish turn)'
+          [void]$history.Add('- invalid: you have already read the window 3 times in a row. STOP reading now. Finish with action=none, done=true, answer=<one sentence from what you just read>.')
+          continue
+        }
+        throw "stuck: model repeated reads (see/window/uia-text/find) without acting or finishing"
+      }
       $sig = "$($d.action)|$($d.word)|$($d.text)|$($d.key)|$($d.title)"
       if ($sig -eq $lastSig) { $sameCount++ } else { $lastSig = $sig; $sameCount = 1 }
       if ($sameCount -ge 3) {
+        # A model that re-reads the same window three times usually already
+        # HAS the answer on screen. Force a finish turn (the last read is
+        # still in context) instead of failing the whole job.
+        if ($d.action -in @('see','window','uia-text','find') -and $readNudges -lt 2) {
+          $readNudges++
+          $sameCount = 0
+          & $log '    (same read 3 times; forcing a finish turn)'
+          [void]$history.Add('- invalid: you repeated the same read 3 times. STOP reading now. Finish with action=none, done=true, answer=<one sentence from what you just read>.')
+          continue
+        }
         throw "stuck: model repeated action '$($d.action)' with the same arguments 3 times ($sig)"
       }
 
+      # Brain shortcut: hands actions need a bound window. If the model asks
+      # to type/keys/uia/close with none bound and the task names the window
+      # ("titled X"), bind it by reading it now instead of burning a turn on
+      # a refused '@' action.
+      if (-not $workHwnd -and -not $title -and $d.action -in @('type','keys','uia','close')) {
+        $tm2 = [regex]::Match([string]$meta.task, "(?i)(?:titled|called|named)\s+'?([^'\.,;]+)'?")
+        if ($tm2.Success) {
+          $bindTitle = $tm2.Groups[1].Value.Trim()
+          $br = Invoke-SeeWindow $bindTitle
+          if ($br.ok) {
+            if ($br.out -match "title='([^']*)'") { $title = $Matches[1] } else { $title = $bindTitle }
+            $hm2 = [regex]::Match([string]$br.out, 'hwnd=(0x[0-9A-Fa-f]+)')
+            $workHwnd = if ($hm2.Success) { $hm2.Groups[1].Value } else { '' }
+            & $log ("    (bound working window '{0}' hwnd={1} before {2})" -f $title, $workHwnd, $d.action)
+            [void]$history.Add(("- window {0} => {1}" -f $bindTitle, (($br.out -split "`r?`n")[0])))
+          }
+        }
+      }
+
       $r = $null
+      $autoVerifiedText = ''
       # Once a handle is known, every verb targets that exact window. A title is
       # only a lookup hint and several live windows can share one.
       $target = if ($workHwnd) { "hwnd:$workHwnd" } else { '@' }
@@ -657,7 +762,19 @@ function Invoke-AgentWorker([string]$id) {
         # handle when available. A screen-wide match can land in a user window.
         'find'      { $a = if ($workHwnd) { @('findtext', "hwnd:$workHwnd", $d.word) } elseif ($title) { @('findtext', '@', $d.word) } else { @('findtext', '--screen', $d.word) }; $r = Invoke-Win $a 30000 }
         'click'     { $a = if ($workHwnd) { @('findtext', "hwnd:$workHwnd", $d.word, '--click') } elseif ($title) { @('findtext', '@', $d.word, '--click') } else { @('findtext', '--screen', $d.word, '--click') }; if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
-        'type'      { $a = @('type', $target, $d.text); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
+        'type'      {
+            $a = @('type', $target, $d.text); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000
+            # Eyes verify hands in the same turn: read the control text back
+            # now (fast UIA, no OCR and no extra model turn) so the next turn
+            # can finish instead of spending a step on a manual readback.
+            if ($r.ok -and $r.out -match 'verified=yes') {
+              $rb = Invoke-Win @('uia-text', $target) 30000
+              if ($rb.ok) {
+                $r.out += "`nreadback: " + (($rb.out -replace "`r?`n", ' ').Trim())
+                if ($rb.out -match [regex]::Escape([string]$d.text)) { $autoVerifiedText = [string]$d.text }
+              }
+            }
+        }
         'keys'      { $a = @('keys', $target, $d.key); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
         'wait'      { Start-Sleep -Milliseconds ([int]$(if ($d.ms) { $d.ms } else { 500 })); $r = @{ ok = $true; out = 'waited' } }
         'uia'       { $r = Invoke-Win @('uia-click', $target, $d.word) 30000 }
@@ -673,6 +790,22 @@ function Invoke-AgentWorker([string]$id) {
                 $workHwnd = $lw.hwnd; $title = $lw.title
                 $r.out += " window=$($lw.hwnd) title='$($lw.title)'"
               }
+              # Single-instance apps (Notepad) hand the file to an existing
+              # window whose pid differs from the launcher stub, which shows
+              # up as a blank Untitled window. When launching a real file,
+              # prefer the window actually titled with the file name.
+              if (Test-Path $d.text) {
+                $leaf = Split-Path $d.text -Leaf
+                $cand = $null
+                for ($pi = 0; $pi -lt 10 -and -not $cand; $pi++) {
+                  $cand = @((Get-WindowSnapshot) | Where-Object { $_.title -like "*$leaf*" }) | Select-Object -First 1
+                  if (-not $cand) { Start-Sleep -Milliseconds 300 }
+                }
+                if ($cand) {
+                  $workHwnd = $cand.hwnd; $title = $cand.title
+                  $r.out += " filewindow=$($cand.hwnd) title='$($cand.title)'"
+                }
+              }
             } catch { $r = @{ ok = $false; out = ''; err = "$_" } }
           }
         'close'     { $r = Invoke-Win @('close', $target) 30000 }
@@ -687,6 +820,7 @@ function Invoke-AgentWorker([string]$id) {
       if ($d.action -in @('see','window','uia-text')) { $histRes = ($res -split "`r?`n")[0] }
       if ($histRes.Length -gt 240) { $histRes = $histRes.Substring(0, 240) + '...' }
       [void]$history.Add(("- {0} {1} => {2}" -f $d.action, $argtxt, ($histRes -replace "`r?`n", ' ')))
+      if ($d.action -in @('type','keys','click','uia','launch','close')) { $screenDirty = $true }
       & $log ("    -> {0}" -f (($res -replace "`r?`n", ' ')))
       if ($d.action -eq 'type' -and $r.ok -and $r.out -match 'verified=yes') {
         $lastTypedText = [string]$d.text
@@ -704,6 +838,7 @@ function Invoke-AgentWorker([string]$id) {
           $verifiedText = ''
         }
       }
+      if ($autoVerifiedText) { $verifiedText = $autoVerifiedText }
     }
     if (-not $finish) {
       throw "incomplete: no verified answer in $maxSteps step(s)"

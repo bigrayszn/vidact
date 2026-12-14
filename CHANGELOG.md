@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.5.0 — 2026-12-14
+
+**Faster, safer MCP hands, and a loop that stops re-reading.**
+
+### Added
+- `win/setup-local-models.ps1`: discovers every model Ollama serves and wires
+  it into Kilo, OpenCode and Freebuff - a context-sized model entry, the
+  filesystem MCP server rooted at `C:/` and `D:/`, the Vidact MCP server, and
+  allow permissions. Idempotent, dry-run available, backs up every file it
+  touches, and never modifies Freebuff's BYOK settings.
+- The MCP server now keeps one persistent PowerShell session instead of
+  spawning a process per call. Calls after the first take ~30 ms instead of
+  seconds. Each call is delivered as a single base64 scriptblock line, so
+  multi-line snippets, early `return`, and thrown errors all behave
+  correctly in stdin mode; a timeout kills and respawns the session.
+
+### Fixed
+- Agent loop: a model that alternates `see` / `uia-text` reads defeated the
+  repeated-action guard and could burn every step re-reading a window it
+  already had the answer from. Consecutive reads of any kind now count
+  together, and the third in a row forces a finish turn instead of failing
+  the job.
+
+### Safety
+- MCP `type` with a `title`/`hwnd` target now verifies the target really is
+  the foreground window before pasting; on mismatch nothing is typed.
+  `send_keys_to` got the same verification.
+- MCP `kill_process` now requires `confirm=true`, always refuses critical
+  system processes (csrss, wininit, services, lsass, ...), and refuses to
+  end the MCP server or its own PowerShell session.
+
+### Verified
+- Self-test: 19/19 checks pass.
+- MCP session + guards exercised end to end: repeat calls ~30 ms, a thrown
+  error (`unknown key`) surfaces as an error and the session recovers,
+  `kill_process` refusals hold, and verified typing into a disposable
+  window reads back correctly.
+- Agent loop: background and foreground type tasks pass; the launch-a-file
+  task now finishes in 5 steps via the consecutive-read guard.
+
+---
+
 ## 1.4.9 — 2026-12-13
 
 **The `keys` verb no longer rejects a window it just focused.**

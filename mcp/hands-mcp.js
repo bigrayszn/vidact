@@ -97,33 +97,107 @@ function Vk($name) {
 function Json($o) { $o | ConvertTo-Json -Compress -Depth 6 }
 `;
 
+// One persistent PowerShell process serves every ps() call: the prelude (and
+// its compiled C# helpers) loads once instead of paying process startup plus
+// a C# compile on every tool call. Calls are serialized through a queue
+// (the stdio dispatcher is concurrent), framed by a sentinel line, and the
+// session is killed and respawned after a timeout so one hung call cannot
+// wedge the server.
+let psChild = null, psBuf = "", psErr = "", psQueue = Promise.resolve(), psWaiter = null;
+
+function psSpawn() {
+  const child = spawn("powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
+    { windowsHide: true });
+  psChild = child;
+  psBuf = ""; psErr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", d => { if (psChild === child) psBuf += d; });
+  child.stderr.on("data", d => { if (psChild === child) psErr += d; });
+  const failWaiter = (val) => { if (psWaiter) { const w = psWaiter; psWaiter = null; w(val); } };
+  child.stdin.on("error", e => {
+    if (psChild !== child) return;
+    psKill();
+    failWaiter({ ok: false, error: String(e && e.message || e) });
+  });
+  child.on("error", e => {
+    if (psChild !== child) return;
+    psChild = null;
+    failWaiter({ ok: false, error: String(e && e.message || e) });
+  });
+  child.on("close", () => {
+    if (psChild !== child) return;
+    psChild = null;
+    failWaiter({ ok: false, error: (psErr || "powershell session exited").slice(-1500) });
+  });
+  child.stdin.write(prelude + "\n");
+  return child;
+}
+
+function psKill() {
+  try { if (psChild) psChild.kill(); } catch {}
+  psChild = null;
+}
+
 function ps(script, timeoutMs = 30000) {
+  const task = () => psOnce(script, timeoutMs);
+  const p = psQueue.then(task, task);
+  psQueue = p.then(() => {}, () => {});
+  return p;
+}
+
+function psOnce(script, timeoutMs) {
   return new Promise((resolve) => {
-    const child = spawn("powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
-      { windowsHide: true });
-    let out = "", err = "", done = false;
-    const timer = setTimeout(() => {
-      if (!done) { try { child.kill(); } catch {} resolve({ ok: false, error: "timeout after " + timeoutMs + "ms" }); }
-    }, timeoutMs);
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", d => out += d);
-    child.stderr.on("data", d => err += d);
-    child.on("error", e => { if (!done) { done = true; clearTimeout(timer); resolve({ ok: false, error: String(e && e.message || e) }); } });
-    child.on("close", (code) => {
+    let child;
+    try { child = psChild || psSpawn(); }
+    catch (e) { return resolve({ ok: false, error: String(e && e.message || e) }); }
+    const startLen = psBuf.length;
+    let done = false;
+    const finish = (val) => {
       if (done) return;
       done = true; clearTimeout(timer);
-      const text = out.trim();
-      const jsonLine = text.split(/\r?\n/).filter(Boolean).pop() || "";
-      let parsed = null;
-      try { parsed = JSON.parse(jsonLine); } catch {}
-      if (parsed) resolve({ ok: true, value: parsed });
-      else if (code !== 0) resolve({ ok: false, error: (err || text || "exit " + code).slice(-1500) });
-      else resolve({ ok: true, value: { output: text.slice(-4000) } });
-    });
-    child.stdin.write(prelude + "\n" + script + "\n");
-    child.stdin.end();
+      if (psWaiter === finish) psWaiter = null;
+      if (psBuf.length > 200000) psBuf = psBuf.slice(-200000);
+      resolve(val);
+    };
+    psWaiter = finish;
+    const timer = setTimeout(() => {
+      psKill();
+      finish({ ok: false, error: "timeout after " + timeoutMs + "ms (powershell session restarted)" });
+    }, timeoutMs);
+    const check = () => {
+      const idx = psBuf.indexOf("__VIDACT_END__", startLen);
+      if (idx >= 0) {
+        const text = psBuf.slice(startLen, idx).trim();
+        const lines = text.split(/\r?\n/).filter(Boolean);
+        const errLine = lines.find(l => l.startsWith("__VIDACT_ERR__"));
+        if (errLine) {
+          return finish({ ok: false, error: errLine.slice("__VIDACT_ERR__".length).trim() || "powershell error" });
+        }
+        const jsonLine = lines.pop() || "";
+        let parsed = null;
+        try { parsed = JSON.parse(jsonLine); } catch {}
+        if (parsed) finish({ ok: true, value: parsed });
+        else finish({ ok: true, value: { output: text.slice(-4000) } });
+      } else if (!done) {
+        setTimeout(check, 25);
+      }
+    };
+    try {
+      // PowerShell's stdin mode (-Command -) executes line by line and cannot
+      // run multi-line blocks, early `return` ends the host, and a throw
+      // would be swallowed. So each call is sent as ONE line carrying the
+      // script as a base64 scriptblock: multi-line code, `return`, and
+      // try/catch all behave normally, throws become __VIDACT_ERR__, and the
+      // sentinel always follows.
+      const payload = Buffer.from(script, "utf8").toString("base64");
+      child.stdin.write("try { & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + payload + "')))) } catch { Write-Output ('__VIDACT_ERR__' + ($_.Exception.Message -replace '[\\r\\n]+', ' ')) }\nWrite-Output '__VIDACT_END__'\n");
+    } catch (e) {
+      psKill();
+      return finish({ ok: false, error: String(e && e.message || e) });
+    }
+    check();
   });
 }
 
@@ -471,11 +545,47 @@ Json @{ dragged=$true }`);
   },
 
   type: {
-    description: "Type text into whatever window is focused. Works with any characters, including unicode.",
-    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    description: "Type text into whatever window is focused. Works with any characters, including unicode. If title (or hwnd, or a 0xHWND title) is given, that window is focused first and the paste only happens after verifying it is the foreground window; otherwise the call fails without typing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string" },
+        title: { type: "string", description: "Optional window title (part of) or 0xHWND to focus and verify before typing." },
+        hwnd: { type: "number", description: "Optional window handle to focus and verify before typing." }
+      },
+      required: ["text"]
+    },
     async run(a) {
       const b64 = Buffer.from(String(a.text ?? ""), "utf8").toString("base64");
+      const t = String(a.title || "").replace(/'/g, "''").trim();
+      const hwndN = Math.round(Number(a.hwnd) || 0);
+      const target = hwndN > 0 ? "'0x" + hwndN.toString(16) + "'" : (t ? "'" + t + "'" : "$null");
       const r = await ps(`
+$target = ${target}
+$focus = $null
+if ($null -ne $target) {
+  if ($target -match '^0[xX][0-9a-fA-F]+$') {
+    $h = [IntPtr]([Convert]::ToInt64($target, 16))
+    $len = [H]::GetWindowTextLength($h)
+    if ($len -le 0) { Json @{ found=$false; typed=0; error=\"no window for handle $target\" }; return }
+    $sb = New-Object System.Text.StringBuilder ($len + 2); [void][H]::GetWindowText($h, $sb, $sb.Capacity)
+    $pid2 = 0; [void][H]::GetWindowThreadProcessId($h, [ref]$pid2)
+    $focus = [pscustomobject]@{ hwnd=[int64]$h; pid=$pid2; title=$sb.ToString() }
+  } else {
+    $focus = FindWin $target
+    if (-not $focus) { Json @{ found=$false; typed=0; error=\"no window matching $target\" }; return }
+  }
+  [void][H]::ShowWindow([IntPtr]$focus.hwnd, 9)
+  try { [Microsoft.VisualBasic.Interaction]::AppActivate($focus.pid) } catch {}
+  [void][H]::SetForegroundWindow([IntPtr]$focus.hwnd)
+  $ok = $false
+  for ($i=0; $i -lt 6; $i++) {
+    Start-Sleep -Milliseconds 150
+    if ([H]::GetForegroundWindow() -eq [IntPtr]$focus.hwnd) { $ok = $true; break }
+    [void][H]::SetForegroundWindow([IntPtr]$focus.hwnd)
+  }
+  if (-not $ok) { Json @{ found=$false; typed=0; focused_title=$focus.title; error='foreground verification failed; not typing' }; return }
+}
 $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))
 $old = Get-Clipboard -Raw -ErrorAction SilentlyContinue
 Set-Clipboard -Value $text -ErrorAction SilentlyContinue
@@ -483,7 +593,8 @@ Start-Sleep -Milliseconds 120
 [System.Windows.Forms.SendKeys]::SendWait('^v')
 Start-Sleep -Milliseconds 250
 if ($null -ne $old -and $old.Length -lt 100000) { Set-Clipboard -Value $old -ErrorAction SilentlyContinue }
-Json @{ typed=$text.Length; chars=$text.Length }
+if ($focus) { Json @{ typed=$text.Length; chars=$text.Length; found=$true; title=$focus.title; hwnd=$focus.hwnd; verified=$true } }
+else { Json @{ typed=$text.Length; chars=$text.Length } }
 `);
       return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
     }
@@ -620,14 +731,47 @@ $list | ConvertTo-Json -Compress -Depth 3`);
   },
 
   kill_process: {
-    description: "End a process by name (without .exe) or pid.",
-    inputSchema: { type: "object", properties: { name: { type: "string" }, pid: { type: "number" } } },
+    description: "End a process by name (without .exe) or pid. Safety: confirm=true is required, critical system processes (csrss, wininit, winlogon, services, lsass, smss, System, Registry, Idle) are always refused, and ending this MCP server or its PowerShell session by pid is refused.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        pid: { type: "number" },
+        confirm: { type: "boolean", description: "Must be true to actually kill. Without it the call fails and nothing is killed." }
+      }
+    },
     async run(a) {
-      const name = String(a.name || "").replace(/'/g, "");
-      const pid = Number(a.pid) || 0;
+      if (a.confirm !== true) return fail("kill_process requires confirm=true; nothing was killed. Re-call with confirm:true only if you really mean to end this process.");
+      const name = String(a.name || "").replace(/'/g, "").replace(/\.exe$/i, "").trim();
+      const pid = Math.round(Number(a.pid) || 0);
+      if (!name && !(pid > 0)) return fail("kill_process needs a name or a pid; nothing was killed.");
+      const critical = ["csrss", "wininit", "winlogon", "services", "lsass", "smss", "system", "registry", "idle", "memory compression", "secure system"];
+      if (name && critical.includes(name.toLowerCase())) return fail("refused: '" + name + "' is a critical system process; nothing was killed.");
+      const psPid = psChild && psChild.pid ? psChild.pid : 0;
+      if (pid > 0 && (pid === process.pid || (psPid && pid === psPid))) return fail("refused: pid " + pid + " is this MCP server or its PowerShell session; nothing was killed.");
+      const critList = critical.map(c => "'" + c + "'").join(",");
       const r = await ps(`
-if (${pid} -gt 0) { Stop-Process -Id ${pid} -Force; Json @{ killed=${pid} } } else { $t = Get-Process -Name '${name}' -ErrorAction SilentlyContinue; Stop-Process -Name '${name}' -Force -ErrorAction SilentlyContinue; Json @{ killed='${name}'; count=@($t).Count } }`);
-      return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
+$critical = @(${critList})
+$ownPid = ${process.pid}
+$psPid = ${psPid}
+if (${pid} -gt 0) {
+  $p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue
+  if (-not $p) { Json @{ killed=${pid}; found=$false; error='no such process' }; return }
+  if ($p.ProcessName.ToLower() -in $critical) { Json @{ killed=${pid}; refused=$true; error=\"critical system process: $($p.ProcessName)\" }; return }
+  if (${pid} -eq $ownPid -or (${psPid} -gt 0 -and ${pid} -eq $psPid)) { Json @{ killed=${pid}; refused=$true; error='own pid' }; return }
+  Stop-Process -Id ${pid} -Force
+  Json @{ killed=${pid}; name=$p.ProcessName }
+} else {
+  $t = @(Get-Process -Name '${name}' -ErrorAction SilentlyContinue)
+  if ($t.Count -eq 0) { Json @{ killed='${name}'; count=0 } ; return }
+  if ($t[0].ProcessName.ToLower() -in $critical) { Json @{ killed='${name}'; refused=$true; error=\"critical system process: $($t[0].ProcessName)\" }; return }
+  if ($t | Where-Object { $_.Id -eq $ownPid -or ($psPid -gt 0 -and $_.Id -eq $psPid) }) { Json @{ killed='${name}'; refused=$true; count=$t.Count; error='target includes own pid' }; return }
+  Stop-Process -Name '${name}' -Force -ErrorAction SilentlyContinue
+  Json @{ killed='${name}'; count=$t.Count }
+}`);
+      if (!r.ok) return fail(r.error);
+      if (r.value && r.value.refused) return fail("refused: " + (r.value.error || "critical/own process") + "; nothing was killed.");
+      return { content: [txt(JSON.stringify(r.value))] };
     }
   },
 
@@ -657,6 +801,12 @@ if (-not $w) { Json @{ found=$false } } else {
   try { [Microsoft.VisualBasic.Interaction]::AppActivate($w.pid) } catch {}
   [void][H]::SetForegroundWindow([IntPtr]$w.hwnd)
   Start-Sleep -Milliseconds 300
+  $verified = $false
+  for ($i=0; $i -lt 5; $i++) {
+    if ([H]::GetForegroundWindow() -eq [IntPtr]$w.hwnd) { $verified = $true; break }
+    [void][H]::SetForegroundWindow([IntPtr]$w.hwnd); Start-Sleep -Milliseconds 200
+  }
+  if (-not $verified) { Json @{ found=$false; typed=0; verified=$false; error='foreground verification failed; not typing' }; return }
   $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))
   $old = Get-Clipboard -Raw -ErrorAction SilentlyContinue
   Set-Clipboard -Value $text -ErrorAction SilentlyContinue
@@ -664,7 +814,7 @@ if (-not $w) { Json @{ found=$false } } else {
   [System.Windows.Forms.SendKeys]::SendWait('^v')
   Start-Sleep -Milliseconds 250
   if ($null -ne $old -and $old.Length -lt 100000) { Set-Clipboard -Value $old -ErrorAction SilentlyContinue }
-  Json @{ found=$true; title=$w.title; typed=$text.Length }
+  Json @{ found=$true; title=$w.title; typed=$text.Length; verified=$verified }
 }`);
       return r.ok ? { content: [txt(JSON.stringify(r.value))] } : fail(r.error);
     }
@@ -890,7 +1040,7 @@ async function handle(msg) {
     return reply(id, {
       protocolVersion: (params && params.protocolVersion) || "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "vidact", version: "1.4.9" }
+      serverInfo: { name: "vidact", version: "1.5.0" }
     });
   }
   if (method === "notifications/initialized" || method === "initialized") return;
