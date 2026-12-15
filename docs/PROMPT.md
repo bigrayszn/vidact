@@ -415,7 +415,7 @@ access, corrected Kilo tuning claims.
 # Is the MCP server the current one, with agent tools?
 '{...initialize...}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}' | node C:\Users\offic\vidact\mcp\hands-mcp.js
-# expect 38 tools including agent_task, agent_subagents, agent_models
+# expect 37 tools including agent_task, agent_subagents, agent_models
 
 # Can a model actually finish a verifiable task?
 powershell -File C:\Users\offic\vidact\win\agent.ps1 run `
