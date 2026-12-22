@@ -25,6 +25,7 @@ Copy-Item (Join-Path $src 'selftest.ps1') $Target -Force
 Copy-Item (Join-Path $src 'elevated-run.ps1') $Target -Force
 Copy-Item (Join-Path $src 'elevate-setup.ps1') $Target -Force
 Copy-Item (Join-Path $src 'agent.ps1') $Target -Force
+Copy-Item (Join-Path $src 'brain.ps1') $Target -Force
 Copy-Item (Join-Path $src 'jobs.ps1') $Target -Force
 Copy-Item (Join-Path $src 'kilo-tune.ps1') $Target -Force
 Copy-Item (Join-Path $src 'setup-local-models.ps1') $Target -Force

@@ -69,7 +69,20 @@ Verbs: `list`, `active`, `find`, `focus`, `type`, `keys`, `click`, `rect`,
 `elevate`.
 
 For a whole task with a local model, use
-`C:\Users\offic\vidact\win\agent.ps1 run "<task>" --bg`.
+`C:\Users\offic\vidact\win\agent.ps1 run "<task>" --bg`. Single-step file tasks
+(`read`/`list`/`search`/`copy`/`move`/`write`/`delete`) and `open <app>` are
+routed deterministically by the task brain; asks like `open my vpn` are refused
+with the installed candidates instead of guessed.
+
+For a task that needs planning, verification and learning, use the brain:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\brain.ps1 "<task>"
+```
+
+`brain.ps1` reuses the same task brain and `win.ps1` verbs, with a PC profile,
+step expectations, confirmation prompts for risky actions (`-Trust` skips them),
+notes between tasks, and `-SaveAs name` / `-Replay name` skills.
 
 ## Do not
 

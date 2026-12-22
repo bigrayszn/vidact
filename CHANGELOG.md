@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.6.0 - 2026-12-22
+
+**A task brain for every agent, and `brain.ps1` to plan, verify and learn.**
+
+### Added
+- **Task brain in `win/agent.ps1`**: deterministic argument inference
+  (`launch.text`, `window.title`, `type.text`, `find/click/uia.word`, `file.*`)
+  and app-name resolution (`Resolve-AppTarget`): aliases (`notepad`,
+  `calculator`, `settings`, browsers), Start Menu shortcuts and packaged-app
+  AppIDs. An ambiguous name such as `open my vpn` fails with the installed
+  candidate list instead of guessing or launching nothing.
+- **Deterministic single-step file tasks**: `read`, `list`, `search`, `write`,
+  `copy`, `move` and `delete` run the `file` action directly from the task text
+  and answer from the verified result; `read` gets one model summary turn and
+  falls back to the verified excerpt if the model does not answer.
+- **Save-as verification against disk**: `open Notepad, type '...', save as
+  file.txt in C:\folder` runs a deterministic save pipeline (`^s` -> full path
+  -> `{ENTER}`) and finishes only when the file exists.
+- **`win/brain.ps1`**: higher-level agent that profiles the PC (OS, GPU, drives,
+  apps), plans tasks, verifies expected text after each GUI step, keeps notes
+  between tasks, confirms risky actions (`-Trust` skips), and saves successful
+  runs as replayable skills (`-SaveAs` / `-Replay`). Single-step file tasks and
+  `open <app>` reuse the task brain and run deterministically.
+- `install.ps1` copies `brain.ps1`; `full-access.ps1` refreshes the Freebuff
+  `vidact` skill to the current version and mentions `brain.ps1`.
+
+### Fixed
+- `keys` action now converts friendly combos (`ctrl+s`, `enter`, `ctrl+shift+s`,
+  `alt+f4`, `f5`) to the SendKeys syntax `win.ps1` expects (`^s`, `{ENTER}`,
+  `^+s`, `%{F4}`, `{F5}`); previously `ctrl+s` was typed literally into the
+  window.
+- File results are kept in agent context (`LAST RESULT:` plus a 700-char history
+  line) so the model answers from actual content instead of a first-line
+  truncation.
+- A `launch` step in a GUI task that also contains a save path no longer takes
+  the path as the app name; the opening clause (`open Notepad`) wins.
+- Launch binding handles `shell:AppsFolder\<AppID>` and argument launches.
+
+---
+
 ## 1.5.1 — 2026-12-14
 
 **Full access is one command, and the Kilo tuning claim is corrected.**

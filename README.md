@@ -1,6 +1,6 @@
 # Vidact
 
-**Version 1.5.1** · [CHANGELOG.md](CHANGELOG.md)
+**Version 1.6.0** · [CHANGELOG.md](CHANGELOG.md)
 
 **Eyes and hands for any Windows app.** See what a window shows, read it, click
 it, type into it, and let background agents do long jobs without taking over
@@ -131,6 +131,55 @@ Measured on one machine, File Explorer demo (`app-demo.ps1 -What explorer`):
 `agent.ps1` runs one local model loop per task. The model may only pick from a
 fixed list of verbs, so a small model cannot invent actions. Every turn starts
 with a fresh screen read.
+
+### The task brain (1.6.0)
+
+Before the model sees a task, a deterministic **task brain** in `agent.ps1`
+understands it:
+
+- **Single-step file tasks** (`read`, `list`, `search`, `write`, `copy`, `move`,
+  `delete`) run the `file` action directly from the task text and answer from
+  the verified result. A read gets one model turn to summarize, then falls back
+  to the verified excerpt instead of looping.
+- **App names are resolved** (`notepad` -> `notepad.exe`, Start Menu shortcuts,
+  packaged-app AppIDs). A name that matches several installed apps (`open my
+  vpn`) is refused with the candidate list that is actually installed, never
+  guessed.
+- **Missing action arguments are inferred** from the model's other fields or
+  the task text (`launch.text`, `window.title`, `type.text`, `find/click/uia.word`,
+  `file.*`), and friendly key names (`ctrl+s`, `enter`) are converted to
+  SendKeys syntax (`^s`, `{ENTER}`) before reaching `win.ps1`.
+- **Save-as tasks are verified against disk**: `open Notepad, type 'Hello',
+  save as test.txt in C:\Temp` runs a deterministic save pipeline
+  (`^s` -> type the full path -> `{ENTER}`) and finishes only when the file
+  exists.
+- **File results stay in context** (the `LAST RESULT:` block plus a longer
+  history line) so the model can answer from the real content, not a first-line
+  truncation.
+
+### `brain.ps1`: plan, act, verify, learn
+
+`brain.ps1` is the higher-level companion: it learns a home profile of this PC
+(OS, GPU, drives, apps), plans the task, acts with full PC access, checks the
+expected text after each step, remembers notes between tasks, and can save a
+successful run as a replayable skill. It reuses the task brain, so single-step
+file tasks and `open <app>` run deterministically without model planning.
+
+```powershell
+brain.ps1 "List the files in C:\VidactTest"
+brain.ps1 "Read C:\VidactTest\test1.txt and summarize its contents"
+brain.ps1 "open calculator"
+brain.ps1 "..." -SaveAs tidy      # keep the steps if the task succeeds
+brain.ps1 -Replay tidy            # run them again with no model
+brain.ps1 -List                   # saved skills
+brain.ps1 -Rescan                 # relearn what is on this PC
+brain.ps1 "..." -Trust            # no confirmation prompts
+```
+
+Hold `Ctrl+Alt+Q` (or create `%LOCALAPPDATA%\Vidact\brain\STOP`) to stop it.
+Without `-Trust`, risky commands, deletes, purchases, and form submissions ask
+for confirmation first; app opens resolved from Start Menu aliases/shortcuts do
+not.
 
 ```powershell
 # foreground: streams here, you watch it
@@ -280,7 +329,8 @@ folder to your `PATH`, then the examples below work as written.
 |---|---|
 | `win.ps1` | the verbs, the guard, the OCR and UI Automation helpers, session mode |
 | `WindowCtl.cs` | Win32 calls: list, focus, type, keys, click, capture, OCR capture |
-| `agent.ps1` | agents, subagents, background jobs, job control |
+| `agent.ps1` | agents, subagents, background jobs, job control, task brain |
+| `brain.ps1` | plans, acts, verifies and learns skills; reuses the task brain and win.ps1 |
 | `kilo-tune.ps1` | inspect or session-tune Kilo's native local model server, verify the router |
 | `setup-local-models.ps1` | wire every Ollama model into Kilo, OpenCode and Freebuff |
 | `full-access.ps1` | allow-all permissions, Vidact instructions, Freebuff skill |

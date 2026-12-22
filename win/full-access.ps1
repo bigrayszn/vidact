@@ -154,6 +154,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\wi
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\agent.ps1 run "<task>" --bg
 ```
 
+For a task that needs planning, verification and learning, use the brain:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\brain.ps1 "<task>"
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\brain.ps1 "..." -Trust
+```
+
 Look, act, verify. Do not claim a click or keystroke without a Vidact call.
 $end
 "@
@@ -179,11 +186,7 @@ if (-not (Test-Path $FreebuffWorkspace)) {
         }
     } else { Write-Host "  ok   AGENTS.md (already full access)" }
 
-    if (-not (Test-Path $skill)) {
-        if ($Verify) { Write-Host "  TODO skills\vidact\SKILL.md" }
-        else {
-            New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
-            Write-Utf8 $skill @"
+    $skillText = @"
 ---
 name: vidact
 description: Full hands-on control of this Windows PC. Use whenever the user asks to open, close, click, type in, read, or control an application, a window, the screen, the mouse, or the keyboard; to automate a desktop task; or to see what is on screen. Vidact is the default for all desktop work and has full access to the whole filesystem.
@@ -202,13 +205,23 @@ Look: `see --screen`, `see <0xHWND>`, `list`, `uia <0xHWND>`.
 Act: `focus`, `findtext --screen "text" --click`, `uia-click`, `uia-text`,
 `type`, `keys`, `run`, `move`, `close`.
 Whole task: `agent.ps1 run "<task>" --bg`, then `agent.ps1 status <id>`.
+File tasks and app opens are handled deterministically by the task brain.
+Planned, verified and learning tasks: `brain.ps1 "<task>"` (add `-Trust` to
+skip confirmation prompts; `-SaveAs name` keeps a replayable skill).
 
 Never invent coordinates; use a line from `see` or `findtext`. Verify the screen
 after acting and report what changed.
 "@
+    $oldSkill = if (Test-Path $skill) { Get-Content -LiteralPath $skill -Raw } else { '' }
+    if ($oldSkill -ne $skillText) {
+        if ($Verify) { Write-Host "  TODO skills\vidact\SKILL.md (would update)" }
+        else {
+            New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
+            if (Test-Path $skill) { [void](Save-Backup $skill 'bak-fullaccess') }
+            Write-Utf8 $skill $skillText
             Write-Host "  done skills\vidact\SKILL.md"
         }
-    } else { Write-Host "  ok   skills\vidact\SKILL.md (exists)" }
+    } else { Write-Host "  ok   skills\vidact\SKILL.md (already current)" }
 }
 
 Write-Host ""

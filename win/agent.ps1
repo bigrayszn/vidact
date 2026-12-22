@@ -767,6 +767,36 @@ function Get-KeysFromTask([string]$task) {
   return ''
 }
 
+function ConvertTo-SendKeys([string]$key) {
+  # win.ps1 keys speaks SendKeys syntax (^s, {ENTER}); small models and tasks
+  # write ctrl+s / enter. Accept both and always hand win.ps1 a real combo.
+  $k = ([string]$key).Trim()
+  if (-not $k) { return '' }
+  if ($k -match '^[\^%+]' -or $k -match '^\{[^}]+\}$') { return $k }
+  $map = @{
+    'ctrl' = '^'; 'control' = '^'; 'alt' = '%'; 'shift' = '+'; 'win' = '#'; 'windows' = '#'; 'cmd' = '#'
+    'enter' = '{ENTER}'; 'return' = '{ENTER}'; 'esc' = '{ESC}'; 'escape' = '{ESC}'; 'tab' = '{TAB}'
+    'space' = ' '; 'backspace' = '{BACKSPACE}'; 'delete' = '{DELETE}'; 'del' = '{DELETE}'
+    'insert' = '{INSERT}'; 'home' = '{HOME}'; 'end' = '{END}'; 'pageup' = '{PAGEUP}'; 'pgup' = '{PAGEUP}'
+    'pagedown' = '{PAGEDOWN}'; 'pgdn' = '{PAGEDOWN}'; 'up' = '{UP}'; 'down' = '{DOWN}'; 'left' = '{LEFT}'; 'right' = '{RIGHT}'
+  }
+  $parts = @($k -split '\s*\+\s*' | Where-Object { $_ })
+  if ($parts.Count -eq 0) { return $k }
+  $mods = ''
+  if ($parts.Count -gt 1) {
+    for ($i = 0; $i -lt $parts.Count - 1; $i++) {
+      $p = $parts[$i].ToLowerInvariant()
+      if ($map.ContainsKey($p) -and @('^','%','+','#') -contains $map[$p]) { $mods += $map[$p] }
+      else { return $k }
+    }
+  }
+  $last = $parts[-1].ToLowerInvariant()
+  if ($map.ContainsKey($last) -and @('^','%','+','#') -notcontains $map[$last]) { return $mods + $map[$last] }
+  if ($last -match '^f([1-9]|1[0-2])$') { return $mods + '{' + $last.ToUpperInvariant() + '}' }
+  if ($last.Length -eq 1) { return $mods + $last }
+  return $k
+}
+
 function Get-ClickPhraseFromTask([string]$task) {
   $t = [string]$task
   $m = [regex]::Match($t, '(?i)\b(?:click|press|tap|select|choose)\s+(?:on\s+)?(?:the\s+)?(?:button|link|option|tab|menu|item|control|label)?\s*(?:labeled|labelled|called|named|titled)?\s*["'']([^"'']{1,80})["'']')
@@ -863,6 +893,54 @@ function Get-TaskSavePath([string]$task) {
   return ''
 }
 
+function Invoke-FileAction([string]$fa, [string]$fp, [string]$fp2, [string]$fpat, [string]$fc) {
+  # Executes one file operation and returns @{ ok; out; err }.
+  # Shared by the agent loop and brain.ps1 so both behave identically.
+  try {
+    switch ($fa) {
+      'list' {
+        $items = Get-ChildItem -Path $fp -ErrorAction Stop | Select-Object -First 50 Name, @{n='Type';e={if($_.PSIsContainer){'DIR'}else{'FILE'}}}, Length, LastWriteTime
+        return @{ ok = $true; out = ($items | Format-Table -AutoSize | Out-String).Trim() }
+      }
+      'search' {
+        $found = Get-ChildItem -Path $fp -Recurse -Filter $fpat -ErrorAction SilentlyContinue | Select-Object -First 30 FullName
+        $out = ($found | ForEach-Object { $_.FullName }) -join "`n"
+        if (-not $found) { $out = "No files matching '$fpat' found in $fp" }
+        return @{ ok = $true; out = $out }
+      }
+      'read' {
+        if (-not (Test-Path $fp)) { return @{ ok = $false; out = ''; err = "File not found: $fp" } }
+        $txt = [IO.File]::ReadAllText($fp)
+        if ($txt.Length -gt 2000) { $txt = $txt.Substring(0, 2000) + '...[truncated]' }
+        return @{ ok = $true; out = $txt }
+      }
+      'write' {
+        $dir = Split-Path $fp -Parent
+        if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        [IO.File]::WriteAllText($fp, $fc, [Text.Encoding]::UTF8)
+        return @{ ok = $true; out = "Written $($fc.Length) chars to $fp" }
+      }
+      'copy' {
+        Copy-Item -Path $fp -Destination $fp2 -Force
+        return @{ ok = $true; out = "Copied $fp to $fp2" }
+      }
+      'move' {
+        Move-Item -Path $fp -Destination $fp2 -Force
+        return @{ ok = $true; out = "Moved $fp to $fp2" }
+      }
+      'delete' {
+        # Move to Recycle Bin
+        $shell = New-Object -ComObject Shell.Application
+        $folder = $shell.Namespace((Split-Path $fp -Parent))
+        $item = $folder.ParseName((Split-Path $fp -Leaf))
+        if ($item) { $item.InvokeVerb('delete') } else { Remove-Item $fp -Force }
+        return @{ ok = $true; out = "Deleted to Recycle Bin: $fp" }
+      }
+      default { return @{ ok = $false; out = ''; err = "Unknown file_action: $fa" } }
+    }
+  } catch { return @{ ok = $false; out = ''; err = "$_" } }
+}
+
 function Resolve-ActionArgs($d, [string]$task, $plan) {
   # Fill an action's required field from what the model put elsewhere, or from
   # the task itself. Returns the same object; validation still checks it after.
@@ -889,7 +967,10 @@ function Resolve-ActionArgs($d, [string]$task, $plan) {
       $key = & $gv 'key'
       if (-not $key) { foreach ($alt in @('text', 'word')) { if (-not $key) { $key = & $gv $alt } } }
       if (-not $key) { $key = Get-KeysFromTask $task }
-      if ($key) { Set-ModelField $d 'key' ($key -replace '\s+', '') }
+      if ($key) {
+        $conv = ConvertTo-SendKeys $key
+        if ($conv) { Set-ModelField $d 'key' $conv }
+      }
     }
     'find' {
       $word = & $gv 'word'
@@ -912,8 +993,12 @@ function Resolve-ActionArgs($d, [string]$task, $plan) {
     }
     'launch' {
       $text = & $gv 'text'
+      $clause = Get-TaskFirstClause $task
+      # A task that starts with "open ..." names the app in its first clause; a
+      # drive path the model copied from a later "save as C:\..." clause is not it.
+      if ($clause -and (-not $text -or ($text -match '^[A-Za-z]:\\' -and $text -notmatch '\.(exe|lnk|bat|cmd|msc)$'))) { $text = $clause }
       if (-not $text) { foreach ($alt in @('word', 'title', 'path', 'content')) { if (-not $text) { $text = & $gv $alt } } }
-      if (-not $text) { $text = Get-TaskFirstClause $task }
+      if (-not $text) { $text = $clause }
       if ($text) {
         $res = Resolve-AppTarget $text
         if ($res.ok) {
@@ -1016,7 +1101,10 @@ function Invoke-AgentWorker([string]$id) {
     # front, give the model a concrete hint, and remember what was planned.
     $plan = Get-TaskFilePlan $meta.task
     $launchPhrase = ''
-    if (-not $plan.action -and $meta.task -notmatch '[A-Za-z]:\\') { $launchPhrase = Get-TaskFirstClause $meta.task }
+    if (-not $plan.action) {
+      $lf = Get-TaskFirstClause $meta.task
+      if ($lf -and $lf -notmatch '[A-Za-z]:\\') { $launchPhrase = $lf }
+    }
     $launchPlan = $null
     if ($launchPhrase) {
       $lp = Resolve-AppTarget $launchPhrase
@@ -1363,7 +1451,9 @@ if ($d.action -eq 'file' -and $d.file_action -in @('copy','move')) {
             }
         }
         'keys'      {
-            $kb = if ("$($d.key)" -match '(?i)^(ctrl\+s|ctrl\+shift\+s)$') { Get-WindowSnapshot } else { $null }
+            $kc = ConvertTo-SendKeys ([string]$d.key)
+            if ($kc) { $d.key = $kc }
+            $kb = if ("$($d.key)" -match '(?i)\^s$|^\{F12\}$') { Get-WindowSnapshot } else { $null }
             $a = @('keys', $target, $d.key); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000
             # Ctrl+S often opens a Save As dialog as a new window. Bind it so the
             # next turn reads and fills the dialog instead of the old window.
@@ -1414,55 +1504,9 @@ if ($d.action -eq 'file' -and $d.file_action -in @('copy','move')) {
           }
         'close'     { $r = Invoke-Win @('close', $target) 30000 }
         'file'      {
-            $fa = [string]$d.file_action
-            $fp = [string]$d.path
-            $fp2 = [string]$d.path2
             $fc = [string]$d.content
-if (-not $fc -and $d.text) { $fc = [string]$d.text }
-            $fpat = [string]$d.pattern
-            try {
-                switch ($fa) {
-                    'list' {
-                        $items = Get-ChildItem -Path $fp -ErrorAction Stop | Select-Object -First 50 Name, @{n='Type';e={if($_.PSIsContainer){'DIR'}else{'FILE'}}}, Length, LastWriteTime
-                        $r = @{ ok = $true; out = ($items | Format-Table -AutoSize | Out-String).Trim() }
-                    }
-                    'search' {
-                        $found = Get-ChildItem -Path $fp -Recurse -Filter $fpat -ErrorAction SilentlyContinue | Select-Object -First 30 FullName
-                        $r = @{ ok = $true; out = ($found | ForEach-Object { $_.FullName }) -join "`n" }
-                        if (-not $found) { $r.out = "No files matching '$fpat' found in $fp" }
-                    }
-                    'read' {
-                        if (Test-Path $fp) {
-                            $txt = [IO.File]::ReadAllText($fp)
-                            if ($txt.Length -gt 2000) { $txt = $txt.Substring(0, 2000) + '...[truncated]' }
-                            $r = @{ ok = $true; out = $txt }
-                        } else { $r = @{ ok = $false; out = ''; err = "File not found: $fp" } }
-                    }
-                    'write' {
-                        $dir = Split-Path $fp -Parent
-                        if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-                        [IO.File]::WriteAllText($fp, $fc, [Text.Encoding]::UTF8)
-                        $r = @{ ok = $true; out = "Written $($fc.Length) chars to $fp" }
-                    }
-                    'copy' {
-                        Copy-Item -Path $fp -Destination $fp2 -Force
-                        $r = @{ ok = $true; out = "Copied $fp to $fp2" }
-                    }
-                    'move' {
-                        Move-Item -Path $fp -Destination $fp2 -Force
-                        $r = @{ ok = $true; out = "Moved $fp to $fp2" }
-                    }
-                    'delete' {
-                        # Move to Recycle Bin
-                        $shell = New-Object -ComObject Shell.Application
-                        $folder = $shell.Namespace((Split-Path $fp -Parent))
-                        $item = $folder.ParseName((Split-Path $fp -Leaf))
-                        if ($item) { $item.InvokeVerb('delete') } else { Remove-Item $fp -Force }
-                        $r = @{ ok = $true; out = "Deleted to Recycle Bin: $fp" }
-                    }
-                    default { $r = @{ ok = $false; out = ''; err = "Unknown file_action: $fa" } }
-                }
-            } catch { $r = @{ ok = $false; out = ''; err = "$_" } }
+            if (-not $fc -and $d.text) { $fc = [string]$d.text }
+            $r = Invoke-FileAction ([string]$d.file_action) ([string]$d.path) ([string]$d.path2) ([string]$d.pattern) $fc
         }
         default     { $r = @{ ok = $false; out = ''; err = "unknown action $($d.action)" } }
       }
@@ -1518,8 +1562,9 @@ if (-not $fc -and $d.text) { $fc = [string]$d.text }
             }
           } elseif ($saveStage -eq 2) { $saveStage = 3 }
           else {
-            # Enter did not produce the file (dialog still open or path rejected).
-            if ($title -match '(?i)\bsave\b|save as|另存') { $saveStage = 2 }
+            # Enter did not produce the file. If the dialog is still open let
+            # the model see it and finish; otherwise stop the pipeline.
+            if ($workHwnd -and $title -match '(?i)\bsave\b|save as|另存') { $saveStage = 2 }
             else { $saveStage = 0 }
           }
         } else {

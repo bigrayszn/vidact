@@ -134,7 +134,32 @@ function Invoke-Shell([string]$cmd, [int]$sec = 120) {
 function Invoke-Action($a) {
   Assert-Go
   if (-not $a.arg -and $a.action -ne 'see') { return @{ ok = $false; out = 'arg is empty' } }
-  if (-not $Trust -and (Test-Risky $a $script:Title)) {
+  # Resolve an app name ("notepad", "calculator", "ExpressVPN") to something
+  # Start-Process can run; an ambiguous name ("vpn") is reported, never guessed.
+  $openRes = $null
+  if ($a.action -eq 'open') {
+    # The model often writes "open Calculator" in arg; keep just the app name.
+    $openArg = ([string]$a.arg).Trim()
+    $openArg = $openArg -replace '(?i)^(open|launch|start|run)\s+', ''
+    $openArg = $openArg.Trim().Trim('"', [char]39)
+    $a.arg = $openArg
+    $openRes = Resolve-AppTarget $openArg
+    if ($openRes.ok -and $openRes.kind -in @('alias', 'shortcut', 'appid')) {
+      $a | Add-Member -NotePropertyName _safe -NotePropertyValue $true -Force
+    }
+    elseif (-not $openRes.ok -and $openRes.kind -eq 'ambiguous') {
+      $top = @($openRes.candidates | Select-Object -First 12)
+      return @{ ok = $false; out = ("ambiguous app name '{0}': it matches {1}. Name the one you want explicitly." -f $openArg, ($top -join ', ')) }
+    }
+    elseif (-not $openRes.ok) {
+      return @{ ok = $false; out = "could not find an installed app or file called '$openArg'. Use the exact Start Menu name or a full path." }
+    }
+  }
+  if ($a.action -eq 'keys') {
+    $kc = ConvertTo-SendKeys ([string]$a.arg)
+    if ($kc) { $a.arg = $kc }
+  }
+  if (-not $Trust -and -not ($a.PSObject.Properties['_safe'] -and $a._safe) -and (Test-Risky $a $script:Title)) {
     Write-Host "`nCONFIRM $($a.action): $($a.arg)" -ForegroundColor Yellow
     if ((Read-Host 'Allow? (y/N)') -ne 'y') { return @{ ok = $false; out = 'user said no. Do not retry this.' } }
   }
@@ -147,10 +172,17 @@ function Invoke-Action($a) {
     'run'     { $r = Invoke-Shell $a.arg }
     'open'    {
       $before = Get-WindowSnapshot
-      Start-Process $a.arg
+      try {
+        $target = if ($openRes -and $openRes.ok) { $openRes.target } else { [string]$a.arg }
+        $larg = if ($openRes -and $openRes.ok) { $openRes.arg } else { '' }
+        if ($target -match '^shell:AppsFolder\\') { $larg = $target; $target = 'explorer.exe' }
+        if ($larg) { Start-Process $target -ArgumentList $larg | Out-Null }
+        else { Start-Process $target | Out-Null }
+      } catch { return @{ ok = $false; out = "$_" } }
       $w = Get-NewWindow $before 10000
       if ($w) { $script:Hwnd = $w.hwnd; $script:Title = $w.title }
-      $r = @{ ok = $true; out = "opened $($a.arg) $($w.title)" }
+      $shown = if ($w) { $w.title } else { '' }
+      $r = @{ ok = $true; out = "opened $target $shown" }
     }
     'window'  {
       $s = Invoke-SeeWindow $a.arg
@@ -200,6 +232,27 @@ function Ask([string]$system, [string]$user, $schema) {
   $res = Invoke-RestMethod -Method Post -Uri $uri -Headers $hdr -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 300
   $txt = if ($script:Engine -eq 'kilo') { $res.choices[0].message.content } else { $res.message.content }
   return ConvertFrom-ModelText ([string]$txt)
+}
+
+function Ask-Plain([string]$system, [string]$user, [int]$maxTokens = 300) {
+  # One plain-text model turn (no JSON schema), used for file summaries.
+  $msgs = @(@{ role = 'system'; content = (Repair-Text $system) }, @{ role = 'user'; content = (Repair-Text $user) })
+  $bytes = $null; $uri = ''; $hdr = @{}
+  if ($script:Engine -eq 'kilo') {
+    $ep = Get-KiloEndpoint
+    if (-not $ep) { throw 'Kilo model server is not running' }
+    Connect-KiloModel $ep $script:Model_
+    $uri = "$($ep.base)/v1/chat/completions"; $hdr = $ep.hdr
+    $body = @{ model = $script:Model_; messages = $msgs; temperature = 0; max_tokens = $maxTokens }
+  } else {
+    $uri = "$($script:Ollama)/api/chat"
+    $body = @{ model = $script:Model_; messages = $msgs; stream = $false; think = $false
+      options = @{ temperature = 0; num_ctx = 16384; num_predict = $maxTokens } }
+  }
+  $bytes = [Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Depth 20))
+  $res = Invoke-RestMethod -Method Post -Uri $uri -Headers $hdr -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 300
+  $txt = if ($script:Engine -eq 'kilo') { $res.choices[0].message.content } else { $res.message.content }
+  return ([string]$txt).Trim()
 }
 
 $StepSchema = @{ type = 'object'; required = @('thought', 'action', 'arg', 'expect')
@@ -255,6 +308,49 @@ try {
   $script:Model_ = if ($Model) { $Model } else { Get-DefaultModel }
   $script:Engine = Resolve-Engine 'auto' $script:Model_
   Write-Host "model=$script:Model_ engine=$script:Engine"
+
+  # Deterministic single-step open task: resolve the app name once and launch
+  # it without spending model turns on Start-menu clicking.
+  $firstClause = Get-TaskFirstClause $Task
+  $isOpenOnly = $firstClause -and ($Task -match '(?i)^\s*(please\s+)?(open|launch|start|run)\s+') -and
+                ($Task -notmatch '(?i)\b(type|typing|click|press|keys|save|read|write|copy|move|delete|search|find|list|window|scroll|drag|then)\b')
+  if ($isOpenOnly) {
+    $or = Resolve-AppTarget $firstClause
+    if (-not $or.ok) {
+      if ($or.kind -eq 'ambiguous') {
+        $top = @($or.candidates | Select-Object -First 12)
+        throw ("ambiguous app name '{0}': it matches {1}. Name the one you want explicitly (for example: open ExpressVPN)." -f $firstClause, ($top -join ', '))
+      }
+      throw "could not find an installed app called '$firstClause'"
+    }
+    $before = Get-WindowSnapshot
+    if ($or.arg) { Start-Process $or.target -ArgumentList $or.arg | Out-Null }
+    else { Start-Process $or.target | Out-Null }
+    $w = Get-NewWindow $before 10000
+    $shown = if ($w) { " ($($w.title))" } else { '' }
+    Write-Host "`nRESULT: Opened $($or.display)$shown." -ForegroundColor Green
+    return
+  }
+
+  # Deterministic single-step file task: no model planning, no risk prompt,
+  # the verified result is the answer. A read gets one plain summary turn.
+  $filePlan = Get-TaskFilePlan $Task
+  if ($filePlan.action -and $filePlan.single) {
+    $fr = Invoke-FileAction $filePlan.action $filePlan.path $filePlan.path2 $filePlan.pattern $filePlan.content
+    if (-not $fr.ok) { throw "file task failed: $($fr.err)" }
+    if ($filePlan.action -eq 'read') {
+      $answer = Get-FileAnswer $filePlan ([string]$fr.out)
+      try {
+        $sum = Ask-Plain 'Summarize the file content below in 2-3 short, concrete sentences. Use only facts from the content. Reply with plain text.' ("File: $($filePlan.path)`nCONTENT:`n$($fr.out)") 260
+        if ($sum) { $answer = $sum }
+      } catch { }
+      Write-Host "`nRESULT: $answer" -ForegroundColor Green
+      return
+    }
+    $answer = Get-FileAnswer $filePlan ([string]$fr.out)
+    Write-Host "`nRESULT: $answer" -ForegroundColor Green
+    return
+  }
 
   $about = Cut ([string](Get-Content $Home_ -Raw)) 3000
   $notes = if (Test-Path $Notes) { (Get-Content $Notes -Tail 30) -join "`n" } else { '' }

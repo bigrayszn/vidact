@@ -1,11 +1,11 @@
-# Vidact — complete build specification
+# Vidact â€” complete build specification
 
 This document is the full, unabridged record of what Vidact is, what was asked
 for, what was decided, what was built, what was measured, and how every part is
 used. It is written as a specification so the whole system can be rebuilt or
 handed to another agent without losing anything.
 
-Last updated: 2026-12-14 · target release: 1.5.1
+Last updated: 2026-12-22 Â· target release: 1.6.0
 
 ---
 
@@ -15,7 +15,7 @@ Last updated: 2026-12-14 · target release: 1.5.1
 2. **Run tasks in the background** so Vidact does not interrupt the user while
    they are doing other things.
 3. **Let the user choose foreground or background** for every task.
-4. **Make all local models use Vidact by default** — no routing through another
+4. **Make all local models use Vidact by default** â€” no routing through another
    app, no per-task setup.
 5. **Import the local GGUF models directly into Kilo Desktop**, using Kilo's own
    native local-model option rather than Ollama.
@@ -42,16 +42,16 @@ Four layers, each usable on its own:
 | Layer | Path | Role |
 |---|---|---|
 | Hands | `win/win.ps1`, `win/WindowCtl.cs` | Deterministic control of Windows: OCR, click, type, UIA, windows, clipboard, launch, elevate. No model involved. |
-| Agent | `win/agent.ps1` | The decision loop: read screen → one JSON action → execute → verify → repeat. Foreground or hidden background worker. Subagents. |
+| Agent | `win/agent.ps1` | The decision loop: read screen â†’ one JSON action â†’ execute â†’ verify â†’ repeat. Foreground or hidden background worker. Subagents. |
 | MCP server | `mcp/hands-mcp.js` | Makes the hands and the agent available as MCP tools to OpenCode, Kilo Desktop, Claude, or any MCP client. |
-| Kilo native models | `%APPDATA%\Kilo Desktop\plugins\kilo.local-inference\` | GGUFs registered in Kilo's own llama.cpp router — no Ollama, no second app. |
+| Kilo native models | `%APPDATA%\Kilo Desktop\plugins\kilo.local-inference\` | GGUFs registered in Kilo's own llama.cpp router â€” no Ollama, no second app. |
 
 Runtime state: `%LOCALAPPDATA%\Vidact\jobs\<id>\`
 (`meta.json`, `log.txt`, `result.json`, `exit.code`).
 
 ---
 
-## 3. The hands (`win.ps1`) — verbs and behaviour
+## 3. The hands (`win.ps1`) â€” verbs and behaviour
 
 Deterministic, scriptable, no model:
 
@@ -70,11 +70,11 @@ Deterministic, scriptable, no model:
 Toolkit loading (performance):
 
 - `agent.ps1` dot-sources the verbs **once per process**, not once per action.
-- `win.ps1` ends with its own command-line dispatch (`$argv = @()` …
+- `win.ps1` ends with its own command-line dispatch (`$argv = @()` â€¦
   `Invoke-Verb`), which throws when dot-sourced with no arguments. The loader
   cuts that tail and caches the result beside `win.ps1`
   (`.vidact-winlib-<len>.ps1`), because `win.ps1` resolves its helper files
-  (`WindowCtl.cs`) from its own folder — the cache must live there, not in
+  (`WindowCtl.cs`) from its own folder â€” the cache must live there, not in
   `%LOCALAPPDATA%`.
 
 ---
@@ -96,12 +96,12 @@ For each step, up to `--max-steps` (default 12):
 
 Safety guards that exist because small models repeat mistakes:
 
-- Missing required field → not executed, one retry, then hard failure.
-- Same action + same arguments 3× → stuck, fail.
-- Same text typed twice → blocked; a readback that does not contain it is the
+- Missing required field â†’ not executed, one retry, then hard failure.
+- Same action + same arguments 3Ã— â†’ stuck, fail.
+- Same text typed twice â†’ blocked; a readback that does not contain it is the
   only legitimate reason to retype.
-- `done=true` with no answer → rejected and re-asked.
-- A reply that is not usable JSON → one short nudge, then fail. Never treated
+- `done=true` with no answer â†’ rejected and re-asked.
+- A reply that is not usable JSON â†’ one short nudge, then fail. Never treated
   as success.
 
 ### 4.2 Model request
@@ -109,7 +109,7 @@ Safety guards that exist because small models repeat mistakes:
 Two engines, one loop. `--engine auto` (default) uses Kilo when its router is
 running, and treats a model name containing `:` or `/` as an Ollama tag.
 
-Ollama — `/api/chat`:
+Ollama â€” `/api/chat`:
 
 ```
 stream=false, think=false, keep_alive=-1
@@ -117,7 +117,7 @@ format = <JSON schema for the action object>
 options = { temperature: 0, num_ctx: 8192, num_predict: 512 }
 ```
 
-Kilo — `/v1/chat/completions` on the bundled llama.cpp router:
+Kilo â€” `/v1/chat/completions` on the bundled llama.cpp router:
 
 ```
 stream=false, temperature=0, max_tokens=512
@@ -133,9 +133,9 @@ from `runtime\api-key`. With `--no-models-autoload`, the agent calls
 Schema (shared by all actions):
 
 ```
-thought string · answer string · done boolean
+thought string Â· answer string Â· done boolean
 action enum: see|window|find|click|type|keys|wait|uia|uia-text|launch|close|none
-text string · word string · key string · title string · ms integer
+text string Â· word string Â· key string Â· title string Â· ms integer
 required: thought, done, action
 ```
 
@@ -155,14 +155,51 @@ agent.ps1 check [--model M] [--engine E] [--task T] [--max-steps N]
 agent.ps1 _worker <id>            (internal)
 ```
 
-- `--fg` (default) — visible, real input, the user can watch.
-- `--bg` — hidden worker; input via `--bg`, windows never focus.
-- `--parallel` with `sub` — start every subagent at once, each its own job.
+- `--fg` (default) â€” visible, real input, the user can watch.
+- `--bg` â€” hidden worker; input via `--bg`, windows never focus.
+- `--parallel` with `sub` â€” start every subagent at once, each its own job.
 - `models` lists both servers and each Kilo model's `loaded`/`unloaded` state.
-- No `--model` and no `VIDACT_MODEL`: pick the fastest reachable model — a Kilo
+- No `--model` and no `VIDACT_MODEL`: pick the fastest reachable model â€” a Kilo
   4B when the router runs, else a loaded Kilo model, else the Ollama 8B.
 - `check --engine kilo` drives every Kilo model in turn; without `--model` it
   enumerates the router's model list instead of Ollama's tags.
+
+### 4.5 The task brain and `brain.ps1` (1.6.0)
+
+Before a model sees a task, deterministic helpers in `agent.ps1` understand it:
+
+- **Argument inference** (`Resolve-ActionArgs`): fills a missing required field
+  from the model's own neighbouring fields or from the task text (`launch.text`,
+  `window.title`, `type.text`, `find/click/uia.word`, `file.*`). Friendly keys
+  (`ctrl+s`, `enter`) are converted to SendKeys syntax (`^s`, `{ENTER}`).
+- **App resolution** (`Resolve-AppTarget`): alias map (`notepad` ->
+  `notepad.exe`, `calculator` -> `calc.exe`, `settings` -> `ms-settings:`,
+  browsers), Start Menu `.lnk` discovery, and packaged-app AppIDs via
+  `explorer.exe shell:AppsFolder\<AppID>`. Exact/unique matches launch; a name
+  that matches several installed apps (`open my vpn`) is refused with the
+  candidate list, never guessed.
+- **File plans** (`Get-TaskFilePlan` / `Invoke-FileAction`): a single-step file
+  task (`read`, `list`, `search`, `write`, `copy`, `move`, `delete`) runs the
+  `file` action directly from the task text and answers from the verified result
+  (`Get-FileAnswer`); `read` gets one model summary turn and falls back to the
+  verified excerpt. GUI tasks that merely mention a path are excluded.
+- **Save pipeline**: `Get-TaskSavePath` extracts `save as <name> in <folder>`
+  (Documents/Downloads/Desktop mapped to real paths) or an absolute path. If the
+  model tries to finish before that file exists, the loop runs `^s` -> type the
+  full path -> `{ENTER}`, binding the Save As dialog when it appears, and only
+  finishes when the file is on disk.
+- **Context**: file results stay in context (`LAST RESULT:` up to 1500 chars,
+  history up to 700 chars); the screen is skipped for pure plan turns.
+
+`win/brain.ps1` is a higher-level agent built on the same helpers: it profiles
+the PC (OS, GPU, drives, apps), plans the task, verifies expected text after GUI
+steps, keeps notes between tasks, asks before risky actions (`-Trust` skips
+prompts), learns replayable skills (`-SaveAs name` / `-Replay name`), and runs
+single-step file tasks and `open <app>` deterministically.
+
+Every client (OpenCode, Kilo Desktop, Freebuff) receives this through
+`docs/vidact-rules.md`, the Vidact MCP server, `install.ps1`, `full-access.ps1`
+and `setup-local-models.ps1`.
 
 ### 4.4 Job files
 
@@ -209,7 +246,7 @@ Dependency-free stdio JSON-RPC 2.0 server. 37 tools in four groups (seeing, acti
 
 ### 5.4 Registration
 
-OpenCode — `%USERPROFILE%\.config\opencode\opencode.json`:
+OpenCode â€” `%USERPROFILE%\.config\opencode\opencode.json`:
 
 ```json
 "mcp": {
@@ -223,7 +260,7 @@ OpenCode — `%USERPROFILE%\.config\opencode\opencode.json`:
 }
 ```
 
-Kilo Desktop — `%APPDATA%\Kilo Desktop\plugins\kilo.core\agent\runtime\config\kilo\kilo.jsonc`:
+Kilo Desktop â€” `%APPDATA%\Kilo Desktop\plugins\kilo.core\agent\runtime\config\kilo\kilo.jsonc`:
 
 ```jsonc
 {
@@ -284,7 +321,7 @@ New-Item -ItemType HardLink -Path "$env:USERPROFILE\KiloModels\qwen3-abliterated
 ```
 
 Verify the bytes are a GGUF (`GGUF` magic) before registering. Restart Kilo, or
-load through the API, and it appears in Settings → Local Model Server.
+load through the API, and it appears in Settings â†’ Local Model Server.
 
 ### 6.3 Loading and unloading
 
@@ -399,7 +436,7 @@ entries are left alone; every changed file is backed up as
 - Every substantial change bumps the version, updates `README.md` and the
   relevant `docs/`, is committed, tagged `vX.Y.Z`, and pushed.
 - Release notes name the new features, not just "fixes".
-- Current history: `v1.0.0` eyes and hands; `v1.1.0` admin windows and agents;
+- Current history: `v1.6.0` task brain and brain.ps1; `v1.0.0` eyes and hands; `v1.1.0` admin windows and agents;
 `v1.3.0` background-safe input and deterministic jobs; `v1.4.0` fast local
 models and the Kilo tuner; `v1.4.6` truthful active window and parallel
 subagents; `v1.4.7` handle-bound actions; `v1.4.8` verb timeouts and compact
@@ -494,7 +531,7 @@ where a client still writes it, so older builds keep working.
 ### 10.2 Why instructions matter as much as permissions
 
 A model with permission can still refuse: "I can only work inside this folder."
-`docs/vidact-rules.md` states the opposite in the first sections — the user
+`docs/vidact-rules.md` states the opposite in the first sections â€” the user
 grants the whole machine, there is no sandbox, never invent one, and report the
 exact error if a tool fails. It also makes Vidact the default for anything
 about the screen or an app, and documents the `win.ps1` CLI fallback for
@@ -510,7 +547,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\win\full-access.ps1   # "a
 
 Measured: the real pass wrote OpenCode, Kilo and Freebuff; the second pass
 reported `already full access` for all three. OpenCode picked up the new
-`instructions` live, without a restart — this very session began following
+`instructions` live, without a restart â€” this very session began following
 `docs/vidact-rules.md` immediately after the write.
 
 ### 10.4 Freebuff specifics

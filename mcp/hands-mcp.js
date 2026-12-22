@@ -1040,7 +1040,7 @@ async function handle(msg) {
     return reply(id, {
       protocolVersion: (params && params.protocolVersion) || "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "vidact", version: "1.5.1" }
+      serverInfo: { name: "vidact", version: "1.6.0" }
     });
   }
   if (method === "notifications/initialized" || method === "initialized") return;
