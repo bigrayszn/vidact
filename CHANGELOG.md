@@ -1,3 +1,43 @@
+## 1.7.0 - 2026-12-22
+
+**Every agent and local model uses the latest `vidact-core`, with valid configs and real verification.**
+
+### Fixed
+- **OpenCode v2 tool visibility**: `vidact-core` is wired with `codemode: false`
+  and `protocol: "legacy"`, so OpenCode sends the 13 MCP tools directly instead
+  of hiding them behind its built-in `execute` tool (which made models reply in
+  plain text and never act).
+- **Kilo CLI/Desktop config and context**: only `vidact-core` is wired (tool
+  bloat from 11 legacy servers exceeded small local models' context); V2
+  `permissions` arrays are removed in favor of valid V1 `permission` maps;
+  `OLLAMA_CONTEXT_LENGTH` defaults to 40960 and the 4B Kilo limit to 49152/2048
+  so compaction no longer aborts before sending.
+- **`vidact-core.ps1 -Connect`** now upserts the latest `vidact-core` entry in
+  OpenCode, Kilo CLI, Kilo Desktop and `~/.agents/mcp.json`, prunes legacy
+  `vidact` / `hands` / `filesystem` servers, migrates permission maps, validates
+  output and writes timestamped backups plus diffs.
+- **`full-access.ps1`** writes the valid V1 permission map (no `permissions`
+  array), supports OpenCode `providers` and Kilo `provider`, wires latest
+  `vidact-core`, and records backups/diffs.
+- **`setup-local-models.ps1`** stops adding legacy servers, keeps only
+  `vidact-core`, defaults context to 40960, and covers Kilo CLI, Kilo Desktop,
+  OpenCode and Freebuff MCP.
+
+### Changed
+- **`fix-agents.ps1`** diagnoses bloated/legacy MCP entries, missing
+  `codemode`/`protocol`, invalid V2 permissions and small context, and runs
+  clean-vs-live OpenCode tasks checking exact `hello` on disk.
+- **`verify-agents.ps1`** verifies configs and runs real random tasks for
+  OpenCode CLI, Kilo CLI and Freebuff CLI, passing only on exact `hello` files
+  on accepted desktop/workspace paths, with logs in `agent-debug`.
+- **`install-skills.ps1`** refreshes outdated skills (with backups) and adds a
+  `vidact-core` skill; **`install.ps1`** copies `vidact-core.ps1` and the root
+  helper scripts and uses `vidact-core.ps1 -Connect` for `-Register`.
+- **`docs/vidact-rules.md`** now names the `vidact-core` server and its 13
+  tools.
+- **`vidact-core.ps1 -Release`** stages all repo changes, guards against staged
+  secrets and publishes the latest GitHub release after self-tests.
+
 # Changelog
 
 ## 1.6.1 - 2026-12-22

@@ -1,8 +1,12 @@
 # Vidact is your eyes and hands on this PC
 
-You have the `vidact` MCP server. It is the default way to see and act on this
-Windows desktop. Reach for it instead of guessing, describing what the user
-"should" do, or claiming you cannot see the screen.
+You have the `vidact-core` MCP server (13 tools: windows, see, click_text,
+press, type, keys, open, tool_find, tool_install, skill_read, skill_save,
+remember, recall). It is the default way to see and act on this Windows
+desktop. Reach for it instead of guessing, describing what the user "should"
+do, or claiming you cannot see the screen. Always use `vidact-core` tools when
+they are listed; if MCP is unavailable, the same abilities are available from
+the command line below.
 
 ## Access
 

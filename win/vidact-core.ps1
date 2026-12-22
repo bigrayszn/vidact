@@ -266,30 +266,132 @@ if ($Serve) {
 }
 
 # ================================================================ commands
+function ConvertFrom-JsonLoose([string]$text) {
+  $clean = $text.TrimStart([char]0xFEFF)
+  try { return ($clean | ConvertFrom-Json) } catch { }
+  $sb = New-Object System.Text.StringBuilder
+  $inStr = $false; $esc = $false; $i = 0
+  while ($i -lt $clean.Length) {
+    $c = $clean[$i]
+    $n = [char]0; if ($i + 1 -lt $clean.Length) { $n = $clean[$i + 1] }
+    if ($inStr) {
+      [void]$sb.Append($c)
+      if ($esc) { $esc = $false } elseif ($c -eq '\') { $esc = $true } elseif ($c -eq '"') { $inStr = $false }
+      $i++; continue
+    }
+    if ($c -eq '"') { $inStr = $true; [void]$sb.Append($c); $i++; continue }
+    if ($c -eq '/' -and $n -eq '/') { while ($i -lt $clean.Length -and $clean[$i] -ne "`n") { $i++ }; continue }
+    if ($c -eq '/' -and $n -eq '*') {
+      $i += 2
+      while ($i + 1 -lt $clean.Length -and -not ($clean[$i] -eq '*' -and $clean[$i + 1] -eq '/')) { $i++ }
+      $i += 2; continue
+    }
+    [void]$sb.Append($c); $i++
+  }
+  return ($sb.ToString() | ConvertFrom-Json)
+}
+function Write-DiffFile([string]$bak, [string]$file) {
+  $oldEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try {
+    $diff = & git -c core.safecrlf=false diff --no-index --no-color -- "$bak" "$file" 2>$null
+    if ($diff) {
+      $path = "$bak.diff"
+      [IO.File]::WriteAllText($path, (($diff -join "`n") + "`n"), $Utf8)
+      return $path
+    }
+  } catch { } finally { $ErrorActionPreference = $oldEap }
+  return ''
+}
+function Save-JsonChange([string]$file, [string]$label, [string]$oldText, $oldObj, $newObj) {
+  if ((ConvertTo-Json -InputObject $oldObj -Depth 40) -eq (ConvertTo-Json -InputObject $newObj -Depth 40)) {
+    "ok      $label (already uses latest vidact-core)"
+    return
+  }
+  $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+  $bak = "$file.bak-core-$stamp"
+  if (Test-Path -LiteralPath $bak) { $bak = "$file.bak-core-$stamp-$((Get-Random -Max 9999))" }
+  Copy-Item -LiteralPath $file -Destination $bak -Force
+  $newText = (ConvertTo-Json -InputObject $newObj -Depth 40) + "`n"
+  [IO.File]::WriteAllText($file, $newText, $Utf8)
+  try { $null = ConvertFrom-JsonLoose ([IO.File]::ReadAllText($file)) } catch {
+    Copy-Item -LiteralPath $bak -Destination $file -Force
+    "FAIL    $label (write did not parse; reverted from $bak)"
+    return
+  }
+  $diff = Write-DiffFile $bak $file
+  "updated $label (backup: $bak)" + $(if ($diff) { "; diff: $diff" } else { '' })
+}
+function Get-Prop($Obj, [string]$Name) {
+  if ($null -eq $Obj) { return $null }
+  $p = $Obj.PSObject.Properties[$Name]
+  if ($p) { return $p.Value }
+  return $null
+}
+function Ensure-ObjProp($Obj, [string]$Name) {
+  $v = Get-Prop $Obj $Name
+  if ($v -is [pscustomobject]) { return $v }
+  $o = [pscustomobject]@{}
+  $Obj | Add-Member -NotePropertyName $Name -NotePropertyValue $o -Force
+  return $o
+}
+function Remove-Prop($Obj, [string]$Name) {
+  if ($null -ne $Obj) { $p = $Obj.PSObject.Properties[$Name]; if ($p) { $Obj.PSObject.Properties.Remove($Name); return $true } }
+  return $false
+}
+$PermBaseKeys = @('read', 'edit', 'glob', 'grep', 'list', 'bash', 'webfetch', 'todowrite', 'external_directory', 'question', 'task', 'websearch', 'semantic_search', 'codesearch', 'lsp', 'skill', 'todoread', 'doom_loop')
+$ToolNames = @($ToolSpec.GetEnumerator() | ForEach-Object { [string]$_.Key })
+$PermVidactKeys = @('vidact-core_*') + @($ToolNames | ForEach-Object { "vidact-core_$_" })
+function Ensure-PermissionMap($cfg) {
+  $perm = Get-Prop $cfg 'permission'
+  if ($perm -isnot [pscustomobject]) {
+    $perm = [pscustomobject]@{}
+    $cfg | Add-Member -NotePropertyName 'permission' -NotePropertyValue $perm -Force
+  }
+  $valid = @($PermBaseKeys + $PermVidactKeys)
+  foreach ($p in @($perm.PSObject.Properties | Where-Object { $_.Name -like 'vidact-core_*' -and ($valid -notcontains $_.Name) })) {
+    $perm.PSObject.Properties.Remove($p.Name)
+  }
+  foreach ($k in $valid) {
+    $cur = $perm.PSObject.Properties[$k]
+    if (-not $cur) { $perm | Add-Member -NotePropertyName $k -NotePropertyValue 'allow' }
+    elseif ([string]$cur.Value -ne 'allow') { $perm.$k = 'allow' }
+  }
+}
+$LegacyMcpNames = @('vidact', 'hands', 'filesystem')
 function Connect-App([string]$file, [string]$app, $entry) {
-  if (-not (Test-Path -LiteralPath $file)) { "skip (not found): $file"; return }
-  try { $cfg = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json } catch { "skip (cannot parse, add by hand): $file"; return }
-  Copy-Item -LiteralPath $file -Destination "$file.bak-core" -Force
+  if (-not (Test-Path -LiteralPath $file)) { "skip    not found: $file"; return }
+  $raw = [IO.File]::ReadAllText($file)
+  try {
+    $old = ConvertFrom-JsonLoose $raw
+    $cfg = ConvertFrom-JsonLoose $raw
+  } catch {
+    "skip    cannot parse (fix by hand): $file ($($_.Exception.Message))"
+    return
+  }
   switch ($app) {
     'opencode' {
-      if (-not $cfg.PSObject.Properties['mcp']) { $cfg | Add-Member -NotePropertyName 'mcp' -NotePropertyValue ([pscustomobject]@{}) }
-      if (-not $cfg.mcp.PSObject.Properties['servers']) { $cfg.mcp | Add-Member -NotePropertyName 'servers' -NotePropertyValue ([pscustomobject]@{}) }
-      if ($cfg.mcp.servers.PSObject.Properties['vidact-core']) { "already connected: $file"; return }
-      $cfg.mcp.servers | Add-Member -NotePropertyName 'vidact-core' -NotePropertyValue $entry
+      $mcp = Ensure-ObjProp $cfg 'mcp'
+      $servers = Ensure-ObjProp $mcp 'servers'
+      foreach ($n in $LegacyMcpNames) { if (Remove-Prop $servers $n) { "  removed legacy mcp.servers.$n from $file" } }
+      $servers | Add-Member -NotePropertyName 'vidact-core' -NotePropertyValue $entry -Force
+      if (Remove-Prop $cfg 'permissions') { "  removed invalid V2 permissions array from $file" }
+      Ensure-PermissionMap $cfg
     }
     'kilo' {
-      if (-not $cfg.PSObject.Properties['mcp']) { $cfg | Add-Member -NotePropertyName 'mcp' -NotePropertyValue ([pscustomobject]@{}) }
-      if ($cfg.mcp.PSObject.Properties['vidact-core']) { "already connected: $file"; return }
-      $cfg.mcp | Add-Member -NotePropertyName 'vidact-core' -NotePropertyValue $entry
+      $mcp = Ensure-ObjProp $cfg 'mcp'
+      foreach ($n in $LegacyMcpNames) { if (Remove-Prop $mcp $n) { "  removed legacy mcp.$n from $file" } }
+      $mcp | Add-Member -NotePropertyName 'vidact-core' -NotePropertyValue $entry -Force
+      if (Remove-Prop $cfg 'permissions') { "  removed invalid V2 permissions array from $file" }
+      Ensure-PermissionMap $cfg
     }
     'mcpjson' {
-      if ($cfg.mcpServers.PSObject.Properties['vidact-core']) { "already connected: $file"; return }
-      $cfg.mcpServers | Add-Member -NotePropertyName 'vidact-core' -NotePropertyValue $entry
+      $servers = Ensure-ObjProp $cfg 'mcpServers'
+      foreach ($n in $LegacyMcpNames) { if (Remove-Prop $servers $n) { "  removed legacy mcpServers.$n from $file" } }
+      $servers | Add-Member -NotePropertyName 'vidact-core' -NotePropertyValue $entry -Force
     }
     default { throw "unknown app '$app'" }
   }
-  [IO.File]::WriteAllText($file, (ConvertTo-Json -InputObject $cfg -Depth 40), $Utf8)
-  "connected: $file"
+  Save-JsonChange $file $app $raw $old $cfg
 }
 function Test-Server {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -307,10 +409,15 @@ function Test-Server {
 
 if ($Connect) {
   $cmd = @('powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Serve')
-  $local = [pscustomobject]@{ type = 'local'; command = $cmd; enabled = $true }
-  Connect-App "$env:USERPROFILE\.config\opencode\opencode.json" 'opencode' $local
-  Connect-App "$env:APPDATA\Kilo Desktop\plugins\kilo.core\agent\runtime\config\kilo\kilo.jsonc" 'kilo' $local
-  Connect-App "$env:USERPROFILE\.agents\mcp.json" 'mcpjson' ([pscustomobject]@{ command = 'powershell'; args = @($cmd[1..($cmd.Count - 1)]) })
+  # OpenCode v2 hides MCP tools behind its built-in execute tool unless the
+  # server opts out of code mode and uses the legacy tool protocol.
+  $ocEntry = [pscustomobject]@{ type = 'local'; command = $cmd; enabled = $true; codemode = $false; protocol = 'legacy' }
+  $kiloEntry = [pscustomobject]@{ type = 'local'; command = $cmd; enabled = $true }
+  $mcpEntry = [pscustomobject]@{ command = 'powershell'; args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Serve') }
+  Connect-App "$env:USERPROFILE\.config\opencode\opencode.json" 'opencode' $ocEntry
+  Connect-App "$env:USERPROFILE\.config\kilo\kilo.jsonc" 'kilo' $kiloEntry
+  Connect-App "$env:APPDATA\Kilo Desktop\plugins\kilo.core\agent\runtime\config\kilo\kilo.jsonc" 'kilo' $kiloEntry
+  Connect-App "$env:USERPROFILE\.agents\mcp.json" 'mcpjson' $mcpEntry
 }
 elseif ($Scan) { "registry: $(Update-Registry) tools" }
 elseif ($Resume) { Remove-Item $StopFile -ErrorAction SilentlyContinue; 'resumed' }
@@ -332,16 +439,19 @@ elseif ($Release) {
   $readme = [IO.File]::ReadAllText("$PWD\README.md")
   if ($readme -notmatch '\*\*Version (\d+)\.(\d+)\.(\d+)\*\*') { throw 'no version line in README' }
   $ver = "$($Matches[1]).$([int]$Matches[2] + 1).0"
-  $body = [IO.File]::ReadAllText($PSCommandPath)
-  if ($body -match '(ghp_[A-Za-z0-9]{20,}|github_pat_\w{20,}|sk-[A-Za-z0-9_\-]{20,})') { throw 'a secret key is in the script: not publishing' }
-  if (-not (Confirm-Box "All tests passed. Publish Vidact $ver (vidact-core.ps1) to your public GitHub?")) { throw 'cancelled' }
+  if (-not (Confirm-Box "All tests passed. Publish Vidact $ver to your public GitHub?")) { throw 'cancelled' }
   [IO.File]::WriteAllText("$PWD\README.md", ($readme -replace '\*\*Version \d+\.\d+\.\d+\*\*', "**Version $ver**"), $Utf8)
   $log = [IO.File]::ReadAllText("$PWD\CHANGELOG.md")
-  [IO.File]::WriteAllText("$PWD\CHANGELOG.md", "## $ver - $(Get-Date -Format yyyy-MM-dd)`n`n- vidact-core: shared tools for all models, own cursor, auto-pause, tool registry.`n`n$log", $Utf8)
-  git add -- win/vidact-core.ps1 README.md CHANGELOG.md
-  git commit -m "Vidact $ver" -- win/vidact-core.ps1 README.md CHANGELOG.md; if ($LASTEXITCODE) { throw 'commit failed' }
+  [IO.File]::WriteAllText("$PWD\CHANGELOG.md", "## $ver - $(Get-Date -Format yyyy-MM-dd)`n`n- vidact-core: shared tools for every agent and local model, latest wiring, valid configs.`n`n$log", $Utf8)
+  git add -A
+  $staged = (git diff --cached) -join "`n"
+  if ($staged -match '(ghp_[A-Za-z0-9]{20,}|github_pat_\w{20,}|sk-[A-Za-z0-9_\-]{20,})') { git reset; throw 'a secret key is staged: not publishing' }
+  git commit -m "Vidact $ver"; if ($LASTEXITCODE) { throw 'commit failed' }
   git tag "v$ver"; git push origin HEAD "v$ver"; if ($LASTEXITCODE) { throw 'push failed' }
-  if (Get-Command gh -ErrorAction SilentlyContinue) { gh release create "v$ver" --title "Vidact $ver" --notes "Shared core, own cursor, auto-pause, tool registry." --latest }
+  if (Get-Command gh -ErrorAction SilentlyContinue) { gh release create "v$ver" --title "Vidact $ver" --notes "Shared vidact-core tools and latest wiring for OpenCode, Kilo CLI, Kilo Desktop and Freebuff." --latest }
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PWD 'install.ps1') | Out-Null
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PWD 'install-skills.ps1') | Out-Null
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Connect
   "published $ver"
 }
 else { Get-Content $PSCommandPath -TotalCount 11 }

@@ -1,6 +1,6 @@
 # Vidact
 
-**Version 1.6.1** · [CHANGELOG.md](CHANGELOG.md)
+**Version 1.7.0** · [CHANGELOG.md](CHANGELOG.md)
 
 **Eyes and hands for any Windows app.** See what a window shows, read it, click
 it, type into it, and let background agents do long jobs without taking over
@@ -305,25 +305,42 @@ Ollama's blob costs no extra disk. Loading is on demand through
 
 ## Full access for every local model
 
-`full-access.ps1` makes OpenCode, Kilo Desktop and Freebuff full-PC agents:
+`full-access.ps1` makes OpenCode, Kilo CLI, Kilo Desktop and Freebuff full-PC
+agents:
 
-- allow every action on every resource (`permissions` ruleset),
+- allow every action on every resource through the valid V1 `permission` map
+  (`{ "read": "allow", "vidact-core_*": "allow", ... }`); the V2 `permissions`
+  array is removed because Kilo/OpenCode V1 reject it,
+- wire the latest `vidact-core` MCP server (13 tools) and remove legacy
+  `vidact` / `hands` / `filesystem` servers that bloat the tool list for local
+  models; OpenCode gets `codemode: false` and `protocol: "legacy"` so its v2
+  client exposes the MCP tools directly instead of hiding them in code mode,
 - load `docs/vidact-rules.md` as instructions, so Vidact is the default for
   desktop work,
 - mark every configured Ollama model as tool-capable,
 - add a managed `AGENTS.md` block and a `skills\vidact\SKILL.md` skill to the
   Freebuff workspace.
 
-It is idempotent, backs up every file it changes, and `-Verify` shows what it
-would do without writing. `setup-local-models.ps1` is the companion that wires
-each Ollama model itself into the three clients. Together they are the whole
-"no sandbox, use Vidact" setup:
+It is idempotent, backs up every file it changes with a timestamp and writes a
+`.diff` beside the backup, and `-Verify` shows what it would do without
+writing. `setup-local-models.ps1` is the companion that wires each Ollama
+model itself into Kilo CLI, Kilo Desktop, OpenCode and Freebuff's
+`~/.agents/mcp.json`, with a 40960-token default context (matching
+`OLLAMA_CONTEXT_LENGTH`). Together they are the whole "no sandbox, use Vidact"
+setup:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\win\full-access.ps1 -Verify
 powershell -NoProfile -ExecutionPolicy Bypass -File .\win\full-access.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\win\setup-local-models.ps1 -DryRun
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\vidact-core.ps1 -Connect
 ```
+
+`verify-agents.ps1` runs real file tasks through OpenCode, Kilo CLI and
+Freebuff and passes each app only when the exact `hello` file exists on disk.
+`fix-agents.ps1` diagnoses tool bloat, schema mistakes and context limits, and
+`-FixContext` raises Ollama's context. `install-skills.ps1` refreshes outdated
+shared skills (backing them up first).
 
 ## Requirements
 
@@ -366,8 +383,12 @@ folder to your `PATH`, then the examples below work as written.
 | `brain.ps1` | plans, acts, verifies and learns skills; reuses the task brain and win.ps1 |
 | `vidact.ps1` | one front door: pass-through to win.ps1/agent.ps1/jobs.ps1 plus open, do, resume, skills, index/ask, sort/undo, care/brief, watch, voice, score |
 | `kilo-tune.ps1` | inspect or session-tune Kilo's native local model server, verify the router |
-| `setup-local-models.ps1` | wire every Ollama model into Kilo, OpenCode and Freebuff |
-| `full-access.ps1` | allow-all permissions, Vidact instructions, Freebuff skill |
+| `vidact-core.ps1` | shared MCP server (13 tools) and `-Connect` wiring for every agent |
+| `setup-local-models.ps1` | wire every Ollama model into Kilo CLI/Desktop, OpenCode and Freebuff |
+| `full-access.ps1` | valid V1 allow-all permissions, latest vidact-core, Vidact instructions, Freebuff skill |
+| `fix-agents.ps1` | diagnose tool bloat/schema/context; run real OpenCode tests; `-FixContext` |
+| `verify-agents.ps1` | real random file tasks for OpenCode, Kilo CLI and Freebuff with exact `hello` checks |
+| `install-skills.ps1` | install and refresh shared skills in `~/.agents/skills` and Freebuff |
 | `jobs.ps1` | deterministic verb-step jobs: foreground/background, parallel subagents |
 | `app-demo.ps1` | the Explorer and Notepad demos |
 | `selftest.ps1` | 19 checks on real windows |

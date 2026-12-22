@@ -31,6 +31,11 @@ Copy-Item (Join-Path $src 'jobs.ps1') $Target -Force
 Copy-Item (Join-Path $src 'kilo-tune.ps1') $Target -Force
 Copy-Item (Join-Path $src 'setup-local-models.ps1') $Target -Force
 Copy-Item (Join-Path $src 'full-access.ps1') $Target -Force
+Copy-Item (Join-Path $src 'vidact-core.ps1') $Target -Force
+foreach ($helper in 'fix-agents.ps1', 'install-skills.ps1', 'verify-agents.ps1') {
+    $hp = Join-Path $here $helper
+    if (Test-Path -LiteralPath $hp) { Copy-Item $hp $Target -Force }
+}
 if (Test-Path (Join-Path $src 'tests')) {
     New-Item -ItemType Directory -Force -Path (Join-Path $Target 'tests') | Out-Null
     Copy-Item (Join-Path $src 'tests\*') (Join-Path $Target 'tests') -Force
@@ -88,19 +93,13 @@ function Set-Entry {
 }
 
 if ($Register) {
-    $node = 'node'
-    $cmd = $mcp.Replace('\', '\\')
-    $entry = '"vidact": { "type": "local", "command": ["' + $node + '", "' + $cmd + '"], "enabled": true },'
+    # One canonical wiring helper: latest vidact-core in OpenCode (codemode off,
+    # legacy protocol), Kilo CLI, Kilo Desktop and ~/.agents/mcp.json, with
+    # valid V1 permission maps and legacy vidact/hands/filesystem removed.
     Write-Host ""
-    Write-Host "Registering the Vidact MCP server:"
-    Set-Entry (Join-Path $env:USERPROFILE '.config\opencode\opencode.json') '("mcp"\s*:\s*\{\s*"servers"\s*:\s*\{)' 'vidact' $entry
-    Set-Entry (Join-Path $env:APPDATA 'Kilo Desktop\plugins\kilo.core\agent\runtime\config\kilo\kilo.jsonc') '("mcp"\s*:\s*\{)' 'vidact' $entry
-    # Point both clients at the shared rules so a local model knows to use it.
-    if (Test-Path $rulesTarget) {
-        $rulesEntry = '"instructions": ["' + $rulesTarget.Replace('\', '\\') + '"],'
-        Set-Entry (Join-Path $env:USERPROFILE '.config\opencode\opencode.json') '^\s*\{' 'instructions' $rulesEntry
-        Set-Entry (Join-Path $env:APPDATA 'Kilo Desktop\plugins\kilo.core\agent\runtime\config\kilo\kilo.jsonc') '^\s*\{' 'instructions' $rulesEntry
-    }
+    Write-Host "Connecting the latest vidact-core MCP server everywhere:"
+    $core = Join-Path $Target 'vidact-core.ps1'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $core -Connect
 }
 
 Write-Host ""
@@ -118,17 +117,12 @@ Write-Host "   powershell -NoProfile -ExecutionPolicy Bypass -File `"$ps1`" look
 Write-Host ""
 if (Test-Path $mcp) {
     Write-Host "4) MCP server for local and cloud models:"
-    Write-Host "   node `"$mcp`""
+    Write-Host "   powershell -NoProfile -ExecutionPolicy Bypass -File `"$Target\vidact-core.ps1`" -Serve"
     Write-Host ""
-    Write-Host "   Register it in ~/.config/opencode/opencode.json:"
-    Write-Host '   { "mcp": { "servers": { "vidact": { "type": "local",'
-    Write-Host "       `"command`": [`"node`", `"$($mcp.Replace('\','\\'))`"], `"enabled`": true } } } }"
+    Write-Host "   `".\install.ps1 -Register`" wires the latest vidact-core (13 tools) into"
+    Write-Host "   OpenCode, Kilo CLI, Kilo Desktop and ~/.agents/mcp.json for Freebuff."
+    Write-Host "   OpenCode gets codemode=false + protocol=legacy so tools are visible."
     Write-Host ""
-    Write-Host "   or in Kilo Desktop's kilo.jsonc:"
-    Write-Host '   { "mcp": { "vidact": { "type": "local",'
-    Write-Host "       `"command`": [`"node`", `"$($mcp.Replace('\','\\'))`"], `"enabled`": true } } }"
-    Write-Host ""
-    Write-Host "   `".\install.ps1 -Register`" does both for you."
 }
 Write-Host ""
 Write-Host "5) Agents, subagents, background jobs:"

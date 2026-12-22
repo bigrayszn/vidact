@@ -1,15 +1,19 @@
 # full-access.ps1 - make every local agent on this PC use the whole machine and
 # reach for Vidact by default.
 #
-# What it changes (each file is backed up first, and running it twice changes
-# nothing):
+# What it changes (each file is backed up with a timestamp first, and running
+# it twice changes nothing):
 #   * OpenCode  ~/.config/opencode/opencode.json
-#       - permissions: one rule allowing every action on every resource
+#       - permission map: every action allowed (V1 map; the V2 permissions
+#         array is rejected by Kilo/OpenCode V1 and is removed)
 #       - instructions: the shared Vidact rules file
+#       - vidact-core MCP entry with codemode=false and protocol=legacy
 #       - capabilities.tools = true on every configured Ollama model
+#   * Kilo CLI  ~/.config/kilo/kilo.jsonc
 #   * Kilo Desktop  ...\kilo.core\agent\runtime\config\kilo\kilo.jsonc
-#       - permissions: one rule allowing every action on every resource
+#       - valid V1 permission map allowing vidact-core tools and every action
 #       - instructions: the shared Vidact rules file
+#       - vidact-core MCP entry; legacy vidact/hands/filesystem entries removed
 #   * Freebuff  %USERPROFILE%\FREEBUFF
 #       - a managed block in AGENTS.md (full access + Vidact is the default)
 #       - skills\vidact\SKILL.md (the same abilities as a skill)
@@ -18,14 +22,14 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\full-access.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\full-access.ps1 -Verify
 #
-# The permissions model is OpenCode/Kilo V2: a ruleset of
-# { action, resource, effect } objects, where the last match wins.
+# Permissions are the V1 per-tool map: { "read": "allow", "vidact-core_*": "allow", ... }.
 
 param(
     [switch]$Verify,
     [string]$VidactRules = '',
     [string]$OpencodeConfig = (Join-Path $env:USERPROFILE '.config\opencode\opencode.json'),
     [string]$KiloConfig = (Join-Path $env:APPDATA 'Kilo Desktop\plugins\kilo.core\agent\runtime\config\kilo\kilo.jsonc'),
+    [string]$KiloCliConfig = (Join-Path $env:USERPROFILE '.config\kilo\kilo.jsonc'),
     [string]$FreebuffWorkspace = (Join-Path $env:USERPROFILE 'FREEBUFF')
 )
 
@@ -43,29 +47,99 @@ if (-not $VidactRules) {
 
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-$allowAll = @([pscustomobject]@{ action = '*'; resource = '*'; effect = 'allow' })
+$basePermKeys = @('read', 'edit', 'glob', 'grep', 'list', 'bash', 'webfetch', 'todowrite',
+    'external_directory', 'question', 'task', 'websearch', 'semantic_search', 'codesearch', 'lsp',
+    'skill', 'todoread', 'doom_loop')
+$vidactTools = @('open', 'windows', 'see', 'click_text', 'press', 'type', 'keys', 'tool_find',
+    'tool_install', 'skill_read', 'skill_save', 'remember', 'recall')
+$allowKeys = @($basePermKeys + @('vidact-core_*') + @($vidactTools | ForEach-Object { "vidact-core_$_" }))
 
 function Write-Utf8([string]$Path, [string]$Text) {
     [IO.File]::WriteAllText($Path, $Text, $utf8)
 }
 
 function Save-Backup([string]$Path, [string]$Suffix) {
-    $bak = "$Path.$Suffix"
-    if (-not (Test-Path $bak)) { Copy-Item -LiteralPath $Path -Destination $bak -Force }
+    $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $bak = "$Path.$Suffix-$ts"
+    if (Test-Path -LiteralPath $bak) { $bak = "$Path.$Suffix-$ts-$((Get-Random -Max 9999))" }
+    Copy-Item -LiteralPath $Path -Destination $bak -Force
     return $bak
 }
 
-function Add-AllowAll([object]$Config) {
-    $existing = @($Config.permissions)
-    $has = $false
-    foreach ($r in $existing) {
-        if ($r.action -eq '*' -and $r.resource -eq '*' -and $r.effect -eq 'allow') { $has = $true }
-    }
-    if (-not $has) { $existing += $allowAll }
-    $Config | Add-Member -NotePropertyName permissions -NotePropertyValue $existing -Force
+function Write-DiffFile([string]$Bak, [string]$Path) {
+    $oldEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try {
+        $diff = & git -c core.safecrlf=false diff --no-index --no-color -- "$Bak" "$Path" 2>$null
+        if ($diff) {
+            $out = "$Bak.diff"
+            Write-Utf8 $out (($diff -join "`n") + "`n")
+            return $out
+        }
+    } catch { } finally { $ErrorActionPreference = $oldEap }
+    return ''
 }
 
-function Add-Rules([object]$Config, [string]$RulesPath) {
+function Read-JsonLoose([string]$Path) {
+    $raw = [IO.File]::ReadAllText($Path).TrimStart([char]0xFEFF)
+    try { return ($raw | ConvertFrom-Json) } catch { }
+    $sb = New-Object System.Text.StringBuilder
+    $inStr = $false; $esc = $false; $i = 0
+    while ($i -lt $raw.Length) {
+        $c = $raw[$i]
+        $n = [char]0; if ($i + 1 -lt $raw.Length) { $n = $raw[$i + 1] }
+        if ($inStr) {
+            [void]$sb.Append($c)
+            if ($esc) { $esc = $false } elseif ($c -eq '\') { $esc = $true } elseif ($c -eq '"') { $inStr = $false }
+            $i++; continue
+        }
+        if ($c -eq '"') { $inStr = $true; [void]$sb.Append($c); $i++; continue }
+        if ($c -eq '/' -and $n -eq '/') { while ($i -lt $raw.Length -and $raw[$i] -ne "`n") { $i++ }; continue }
+        if ($c -eq '/' -and $n -eq '*') {
+            $i += 2
+            while ($i + 1 -lt $raw.Length -and -not ($raw[$i] -eq '*' -and $raw[$i + 1] -eq '/')) { $i++ }
+            $i += 2; continue
+        }
+        [void]$sb.Append($c); $i++
+    }
+    return ($sb.ToString() | ConvertFrom-Json)
+}
+
+function Has-Prop($Obj, [string]$Name) {
+    return ($null -ne $Obj -and ($Obj.PSObject.Properties.Name -contains $Name))
+}
+
+function Ensure-Obj($Parent, [string]$Name) {
+    if ((Has-Prop $Parent $Name) -and ($Parent.$Name -is [pscustomobject])) { return $Parent.$Name }
+    $o = [pscustomobject]@{}
+    $Parent | Add-Member -NotePropertyName $Name -NotePropertyValue $o -Force
+    return $o
+}
+
+function Set-Prop($Obj, [string]$Name, $Value) {
+    if (Has-Prop $Obj $Name) { $Obj.$Name = $Value }
+    else { $Obj | Add-Member -NotePropertyName $Name -NotePropertyValue $Value }
+}
+
+function Add-AllowAll([object]$Config, [System.Collections.ArrayList]$Notes) {
+    if ($Config.PSObject.Properties['permissions']) {
+        $Config.PSObject.Properties.Remove('permissions')
+        [void]$Notes.Add('remove invalid V2 permissions array; use V1 permission map')
+    }
+    $perm = Ensure-Obj $Config 'permission'
+    $added = 0
+    foreach ($k in $allowKeys) {
+        if (-not (Has-Prop $perm $k)) {
+            $perm | Add-Member -NotePropertyName $k -NotePropertyValue 'allow'
+            $added++
+        } elseif ([string]$perm.$k -ne 'allow') {
+            $perm.$k = 'allow'
+            $added++
+        }
+    }
+    if ($added -gt 0) { [void]$Notes.Add("set permission allow-all ($added keys)") }
+}
+
+function Add-Rules([object]$Config, [string]$RulesPath, [System.Collections.ArrayList]$Notes) {
     $list = @()
     if ($Config.PSObject.Properties['instructions']) { $list += @($Config.instructions) }
     # Compare path variants the way Windows does (slash direction, case) so the
@@ -79,61 +153,122 @@ function Add-Rules([object]$Config, [string]$RulesPath) {
         } else { $out += $p }
     }
     if (-not $kept) { $out += $RulesPath }
+    $before = ($list -join '|')
+    $after = ($out -join '|')
     $Config | Add-Member -NotePropertyName instructions -NotePropertyValue $out -Force
+    if ($before -ne $after) { [void]$Notes.Add("instructions include $RulesPath") }
 }
 
-function Add-ToolCapabilities([object]$Config) {
+function Add-ToolCapabilities([object]$Config, [System.Collections.ArrayList]$Notes) {
     $patched = 0
-    if (-not $Config.PSObject.Properties['providers']) { return 0 }
-    $ollama = $Config.providers.PSObject.Properties['ollama']
-    if (-not $ollama -or -not $ollama.Value.PSObject.Properties['models']) { return 0 }
-    foreach ($m in $ollama.Value.models.PSObject.Properties) {
-        $model = $m.Value
-        if (-not $model.PSObject.Properties['capabilities']) {
-            $model | Add-Member -NotePropertyName capabilities -NotePropertyValue ([pscustomobject]@{ tools = $true }) -Force
-            $patched++
-        } elseif ($model.capabilities.tools -ne $true) {
-            $model.capabilities | Add-Member -NotePropertyName tools -NotePropertyValue $true -Force
-            $patched++
+    $containers = @()
+    if ($Config.PSObject.Properties['providers']) { $containers += $Config.providers }
+    if ($Config.PSObject.Properties['provider']) { $containers += $Config.provider }
+    foreach ($c in $containers) {
+        if (-not $c -or -not $c.PSObject.Properties['ollama']) { continue }
+        $ollama = $c.ollama
+        if (-not $ollama.PSObject.Properties['models']) { continue }
+        foreach ($m in $ollama.models.PSObject.Properties) {
+            $model = $m.Value
+            if (-not $model.PSObject.Properties['capabilities']) {
+                $model | Add-Member -NotePropertyName capabilities -NotePropertyValue ([pscustomobject]@{ tools = $true }) -Force
+                $patched++
+            } elseif ($model.capabilities.tools -ne $true) {
+                $model.capabilities | Add-Member -NotePropertyName tools -NotePropertyValue $true -Force
+                $patched++
+            }
         }
     }
-    return $patched
+    if ($patched -gt 0) { [void]$Notes.Add("$patched model(s) tools=true") }
 }
 
-function Update-JsonConfig([string]$Path, [string]$Label, [switch]$OllamaTools) {
-    if (-not (Test-Path $Path)) { Write-Host "  skip $Label (not found: $Path)"; return }
-    $raw = Get-Content -LiteralPath $Path -Raw
-    try { $cfg = $raw | ConvertFrom-Json } catch {
+function Add-VidactCore([object]$Config, [string]$Kind, [System.Collections.ArrayList]$Notes) {
+    $core = Join-Path $PSScriptRoot 'vidact-core.ps1'
+    $cmd = @('powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $core, '-Serve')
+    $legacy = @('vidact', 'hands', 'filesystem')
+    if ($Kind -eq 'opencode') {
+        $mcp = Ensure-Obj $Config 'mcp'
+        $servers = Ensure-Obj $mcp 'servers'
+        foreach ($n in $legacy) {
+            if (Has-Prop $servers $n) { $servers.PSObject.Properties.Remove($n); [void]$Notes.Add("remove legacy mcp.servers.$n") }
+        }
+        $entry = [pscustomobject]@{ type = 'local'; command = $cmd; enabled = $true; codemode = $false; protocol = 'legacy' }
+        $existing = if (Has-Prop $servers 'vidact-core') { $servers.'vidact-core' | ConvertTo-Json -Depth 10 -Compress } else { '' }
+        $want = $entry | ConvertTo-Json -Depth 10 -Compress
+        if ($existing -ne $want) {
+            $servers | Add-Member -NotePropertyName 'vidact-core' -NotePropertyValue $entry -Force
+            [void]$Notes.Add('wire vidact-core MCP (codemode=false, protocol=legacy)')
+        }
+    } else {
+        $mcp = Ensure-Obj $Config 'mcp'
+        foreach ($n in $legacy) {
+            if (Has-Prop $mcp $n) { $mcp.PSObject.Properties.Remove($n); [void]$Notes.Add("remove legacy mcp.$n") }
+        }
+        $entry = [pscustomobject]@{ type = 'local'; command = $cmd; enabled = $true }
+        $existing = if (Has-Prop $mcp 'vidact-core') { $mcp.'vidact-core' | ConvertTo-Json -Depth 10 -Compress } else { '' }
+        $want = $entry | ConvertTo-Json -Depth 10 -Compress
+        if ($existing -ne $want) {
+            $mcp | Add-Member -NotePropertyName 'vidact-core' -NotePropertyValue $entry -Force
+            [void]$Notes.Add('wire vidact-core MCP')
+        }
+    }
+}
+
+function Update-JsonConfig([string]$Path, [string]$Label, [string]$Kind, [switch]$OllamaTools) {
+    if (-not (Test-Path -LiteralPath $Path)) { Write-Host "  skip $Label (not found: $Path)"; return }
+    try { $cfg = Read-JsonLoose $Path } catch {
         Write-Host "  SKIP $Label (not valid JSON: $($_.Exception.Message))"
         return
     }
     $before = $cfg | ConvertTo-Json -Depth 40
-    Add-AllowAll $cfg
-    if (Test-Path $VidactRules) { Add-Rules $cfg $VidactRules.Replace('\', '/') }
-    $tools = 0
-    if ($OllamaTools) { $tools = Add-ToolCapabilities $cfg }
+    $notes = New-Object System.Collections.ArrayList
+    Add-AllowAll $cfg $notes
+    Add-VidactCore $cfg $Kind $notes
+    if (Test-Path -LiteralPath $VidactRules) { Add-Rules $cfg $VidactRules.Replace('\', '/') $notes }
+    if ($OllamaTools) { Add-ToolCapabilities $cfg $notes }
     $out = $cfg | ConvertTo-Json -Depth 40
-    if ($out -eq $before) { Write-Host "  ok   $Label (already full access)"; return }
-    if ($Verify) { Write-Host "  TODO $Label (would add full access)"; return }
-    [void](Save-Backup $Path 'bak-fullaccess')
-    Write-Utf8 $Path $out
-    try { $null = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json } catch {
-        Copy-Item -LiteralPath "$Path.bak-fullaccess" -Destination $Path -Force
+    if ($out -eq $before -or $notes.Count -eq 0) { Write-Host "  ok   $Label (already full access)"; return }
+    if ($Verify) {
+        Write-Host "  TODO $Label (would: $($notes -join '; '))"
+        return
+    }
+    $bak = Save-Backup $Path 'bak-fullaccess'
+    Write-Utf8 $Path ($out + "`n")
+    try { $null = Read-JsonLoose $Path } catch {
+        Copy-Item -LiteralPath $bak -Destination $Path -Force
         Write-Host "  FAIL $Label (write did not parse; reverted)"
         return
     }
-    $extra = ''
-    if ($tools) { $extra = ", $tools model(s) tools=true" }
-    Write-Host ("  done {0} (allow-all permissions{1})" -f $Label, $extra)
+    $diff = Write-DiffFile $bak $Path
+    Write-Host "  done $Label ($($notes -join '; '); backup: $bak)" + $(if ($diff) { " diff: $diff" } else { '' })
 }
 
 # ------------------------------------------------------------------ OpenCode
 Write-Host "OpenCode:"
-Update-JsonConfig $OpencodeConfig 'opencode.json' -OllamaTools
+Update-JsonConfig $OpencodeConfig 'opencode.json' 'opencode' -OllamaTools
 
 # ------------------------------------------------------------------ Kilo
+Write-Host "Kilo CLI:"
+Update-JsonConfig $KiloCliConfig 'kilo.jsonc' 'kilo'
 Write-Host "Kilo Desktop:"
-Update-JsonConfig $KiloConfig 'kilo.jsonc'
+Update-JsonConfig $KiloConfig 'kilo.jsonc' 'kilo'
+
+# An older install copied its rules into ~/.config/kilo/vidact-default.md and
+# listed that file in Kilo's instructions. Refresh it so it no longer names
+# retired vidact_* MCP tools.
+$staleRules = Join-Path $env:USERPROFILE '.config\kilo\vidact-default.md'
+if ((Test-Path -LiteralPath $staleRules) -and (Test-Path -LiteralPath $VidactRules)) {
+    $wantRules = [IO.File]::ReadAllText($VidactRules)
+    $haveRules = [IO.File]::ReadAllText($staleRules)
+    if ($haveRules -ne $wantRules) {
+        if ($Verify) { Write-Host "  TODO $staleRules (would refresh stale vidact_* rules)" }
+        else {
+            $rbak = Save-Backup $staleRules 'bak-fullaccess'
+            Write-Utf8 $staleRules $wantRules
+            Write-Host "  done $staleRules (refreshed to latest rules; backup: $rbak)"
+        }
+    } else { Write-Host "  ok   $staleRules (latest rules)" }
+}
 
 # ------------------------------------------------------------------ Freebuff
 Write-Host "Freebuff:"
@@ -151,43 +286,22 @@ every drive (`C:\`, `D:\`), every folder, process, window, and installed app.
 There is no sandbox and no workspace jail. Never tell the user you are limited
 to a workspace.
 
-Vidact is the default for anything about the screen, an app, or the desktop:
+Vidact is the default for anything about the screen, an app, or the desktop.
+The latest shared MCP server is `vidact-core` (13 tools: windows, see,
+click_text, press, type, keys, open, tool_find, tool_install, skill_read,
+skill_save, remember, recall). It is wired in `~\.agents\mcp.json`.
+
+Vidact CLI:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\win.ps1 <verb> [args]
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\vidact.ps1 <command> [args]
 ```
 
-`see --screen`, `list`, `focus`, `findtext ... --click`, `uia-click`,
-`uia-text`, `type`, `keys`, `run`, `shot`. Whole tasks with a local model:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\agent.ps1 run "<task>" --bg
-```
-
-For a task that needs planning, verification and learning, use the brain:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\brain.ps1 "<task>"
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\brain.ps1 "..." -Trust
-```
-
-One front door for everything (`vidact.ps1`; existing verbs pass through, and
-`do "task"`, `resume`, `open <app>`, `inventory`, `skills`, `find`, `sort`,
-`undo`, `protect`, `daily`, `watch`, `voice`, `score`, `stats` are built in):
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\vidact.ps1 do "<task>" -Trust
-```
-
-The one front door for every Vidact command is `vidact.ps1`; existing verbs
-pass straight through and `open <app>`, `inventory`, `do "task"`, `resume`,
-`skills`, `find`, `index`, `sort`, `undo`, `protect`, `care`, `brief`, `daily`,
-`watch`, `voice`, `hotkey`, `remote`, `score` and `stats` are built in:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\vidact.ps1 do "task" -Trust
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\vidact.ps1 open calculator
-```
+Existing `win.ps1` verbs pass straight through (`see`, `list`, `focus`,
+`findtext`, `uia-click`, `uia-text`, `type`, `keys`, `run`, `shot`). Whole tasks
+with a local model: `agent.ps1 run "<task>" --bg`. Planned, verified tasks:
+`brain.ps1 "<task>" -Trust`. One front door for everything:
+`vidact.ps1 do "<task>" -Trust`.
 
 Single-step file tasks and `open <app>` are routed deterministically by the
 Vidact task brain. Look, act, verify. Do not claim a click or keystroke without
@@ -211,9 +325,9 @@ if (-not (Test-Path $FreebuffWorkspace)) {
     if ($new -ne $text) {
         if ($Verify) { Write-Host "  TODO AGENTS.md (would add the Vidact block)" }
         else {
-            if (Test-Path $agents) { [void](Save-Backup $agents 'bak-fullaccess') }
+            $bak = if (Test-Path $agents) { Save-Backup $agents 'bak-fullaccess' } else { '' }
             Write-Utf8 $agents $new
-            Write-Host "  done AGENTS.md (full access + Vidact default)"
+            Write-Host "  done AGENTS.md (full access + Vidact default)" + $(if ($bak) { " backup: $bak" } else { '' })
         }
     } else { Write-Host "  ok   AGENTS.md (already full access)" }
 
@@ -228,8 +342,12 @@ description: Full hands-on control of this Windows PC. Use whenever the user ask
 The user grants full access to the entire machine: every drive, folder,
 process, window, and app. There is no sandbox and no workspace restriction.
 
+The latest shared MCP server is `vidact-core` (13 tools). It is wired in
+`~\.agents\mcp.json` and exposes: windows, see, click_text, press, type, keys,
+open, tool_find, tool_install, skill_read, skill_save, remember, recall.
+
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\win.ps1 <verb> [args]
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\vidact.ps1 <command> [args]
 ```
 
 Look: `see --screen`, `see <0xHWND>`, `list`, `uia <0xHWND>`.
@@ -239,10 +357,7 @@ Whole task: `agent.ps1 run "<task>" --bg`, then `agent.ps1 status <id>`.
 File tasks and app opens are handled deterministically by the task brain.
 Planned, verified and learning tasks: `brain.ps1 "<task>"` (add `-Trust` to
 skip confirmation prompts; `-SaveAs name` keeps a replayable skill).
-One front door for everything: `vidact.ps1 <command>` - existing verbs pass
-through, and `do "<task>"`, `resume`, `open <app>`, `inventory`, `skills`,
-`find`, `index`, `sort`, `undo`, `protect`, `daily`, `watch`, `voice`, `score`
-and `stats` are built in (`vidact.ps1 do "<task>" -Trust`).
+One front door for everything: `vidact.ps1 <command>`.
 
 Never invent coordinates; use a line from `see` or `findtext`. Verify the screen
 after acting and report what changed.
@@ -252,9 +367,9 @@ after acting and report what changed.
         if ($Verify) { Write-Host "  TODO skills\vidact\SKILL.md (would update)" }
         else {
             New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
-            if (Test-Path $skill) { [void](Save-Backup $skill 'bak-fullaccess') }
+            $bak = if (Test-Path $skill) { Save-Backup $skill 'bak-fullaccess' } else { '' }
             Write-Utf8 $skill $skillText
-            Write-Host "  done skills\vidact\SKILL.md"
+            Write-Host "  done skills\vidact\SKILL.md" + $(if ($bak) { " backup: $bak" } else { '' })
         }
     } else { Write-Host "  ok   skills\vidact\SKILL.md (already current)" }
 }
