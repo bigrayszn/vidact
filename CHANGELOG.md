@@ -37,6 +37,10 @@
 - A `launch` step in a GUI task that also contains a save path no longer takes
   the path as the app name; the opening clause (`open Notepad`) wins.
 - Launch binding handles `shell:AppsFolder\<AppID>` and argument launches.
+- `full-access.ps1` writes the Freebuff `AGENTS.md` block and `vidact` skill
+  with single-quoted here-strings, so Markdown backticks and code fences are
+  no longer eaten as PowerShell escapes, and it deduplicates the rules path
+  across slash directions so each client loads `docs/vidact-rules.md` once.
 
 ---
 

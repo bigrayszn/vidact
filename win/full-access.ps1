@@ -68,8 +68,18 @@ function Add-AllowAll([object]$Config) {
 function Add-Rules([object]$Config, [string]$RulesPath) {
     $list = @()
     if ($Config.PSObject.Properties['instructions']) { $list += @($Config.instructions) }
-    if ($list -notcontains $RulesPath) { $list += $RulesPath }
-    $Config | Add-Member -NotePropertyName instructions -NotePropertyValue $list -Force
+    # Compare path variants the way Windows does (slash direction, case) so the
+    # same rules file is not listed twice as C:\... and C:/...
+    $norm = { param($p) ([string]$p).Replace('\', '/').TrimEnd('/').ToLowerInvariant() }
+    $want = & $norm $RulesPath
+    $out = @(); $kept = $false
+    foreach ($p in $list) {
+        if ((& $norm $p) -eq $want) {
+            if (-not $kept) { $out += $RulesPath; $kept = $true }
+        } else { $out += $p }
+    }
+    if (-not $kept) { $out += $RulesPath }
+    $Config | Add-Member -NotePropertyName instructions -NotePropertyValue $out -Force
 }
 
 function Add-ToolCapabilities([object]$Config) {
@@ -132,8 +142,8 @@ $skillDir = Join-Path $FreebuffWorkspace 'skills\vidact'
 $skill = Join-Path $skillDir 'SKILL.md'
 $begin = '<!-- vidact:begin -->'
 $end = '<!-- vidact:end -->'
-$block = @"
-$begin
+$block = @'
+<!-- vidact:begin -->
 ## Vidact: full access, default for desktop work
 
 This PC is the user's own machine and the user grants full access to all of it:
@@ -161,9 +171,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\br
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\brain.ps1 "..." -Trust
 ```
 
-Look, act, verify. Do not claim a click or keystroke without a Vidact call.
-$end
-"@
+Single-step file tasks and `open <app>` are routed deterministically by the
+Vidact task brain. Look, act, verify. Do not claim a click or keystroke without
+a Vidact call.
+<!-- vidact:end -->
+'@
+$block = $block.Replace("`r`n", "`n").Replace("`n", "`r`n")
 
 if (-not (Test-Path $FreebuffWorkspace)) {
     Write-Host "  skip Freebuff (workspace not found: $FreebuffWorkspace)"
@@ -186,7 +199,7 @@ if (-not (Test-Path $FreebuffWorkspace)) {
         }
     } else { Write-Host "  ok   AGENTS.md (already full access)" }
 
-    $skillText = @"
+    $skillText = @'
 ---
 name: vidact
 description: Full hands-on control of this Windows PC. Use whenever the user asks to open, close, click, type in, read, or control an application, a window, the screen, the mouse, or the keyboard; to automate a desktop task; or to see what is on screen. Vidact is the default for all desktop work and has full access to the whole filesystem.
@@ -211,7 +224,7 @@ skip confirmation prompts; `-SaveAs name` keeps a replayable skill).
 
 Never invent coordinates; use a line from `see` or `findtext`. Verify the screen
 after acting and report what changed.
-"@
+'@
     $oldSkill = if (Test-Path $skill) { Get-Content -LiteralPath $skill -Raw } else { '' }
     if ($oldSkill -ne $skillText) {
         if ($Verify) { Write-Host "  TODO skills\vidact\SKILL.md (would update)" }
