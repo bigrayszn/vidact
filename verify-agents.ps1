@@ -391,7 +391,17 @@ else {
     } else {
         Say "Freebuff window: $hwnd  $prompt"
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 focus $hwnd | Out-Null
-        Start-Sleep -Seconds 10
+        $ready = $false
+        for ($w = 0; $w -lt 30 -and -not $ready; $w++) {
+            Start-Sleep -Seconds 1
+            $v = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 see $hwnd 2>&1)
+            $vt = ($v -join "`n")
+            if ($vt -match 'Enter a coding task') { $ready = $true; break }
+            if ($vt -match 'choose model|Esc cancel|Select model') {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 keys $hwnd '{ESC}' | Out-Null
+                Start-Sleep -Seconds 2
+            }
+        }
         $rectLine = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 list 2>&1 | Where-Object { "$_" -match "^$hwnd\s" } | Select-Object -First 1)
         $rx = 27; $ry = 38; $rw = 1752; $rh = 936
         if ("$rectLine" -match '\|\s+(-?\d+),(-?\d+)\s+(\d+)x(\d+)\s+\|') { $rx = [int]$Matches[1]; $ry = [int]$Matches[2]; $rw = [int]$Matches[3]; $rh = [int]$Matches[4] }
@@ -405,12 +415,19 @@ public static class VidVerifyClick {
 }
 '@
         [void][VidVerifyClick]::SetProcessDPIAware()
-        [VidVerifyClick]::Click([int]($rx + 0.27 * $rw), [int]($ry + 0.81 * $rh))
-        Start-Sleep -Milliseconds 400
-        Set-Clipboard -Value $prompt
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 keys $hwnd '^v' | Out-Null
-        Start-Sleep -Milliseconds 700
-        $pasteView = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 see $hwnd 2>&1)
+        $pasteView = @()
+        $pasted = $false
+        for ($try = 1; $try -le 3 -and -not $pasted; $try++) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 focus $hwnd | Out-Null
+            [VidVerifyClick]::Click([int]($rx + 0.27 * $rw), [int]($ry + 0.81 * $rh))
+            Start-Sleep -Milliseconds 500
+            Set-Clipboard -Value $prompt
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 keys $hwnd '^v' | Out-Null
+            Start-Sleep -Seconds 1
+            $pasteView = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 see $hwnd 2>&1)
+            $frag = $name.Substring(0, [Math]::Min(8, $name.Length))
+            if (($pasteView -join "`n") -match [regex]::Escape($frag)) { $pasted = $true }
+        }
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 keys $hwnd '{ENTER}' | Out-Null
         $hit = [pscustomobject]@{ Ok = $false; Path = ''; Raw = '' }
         for ($i = 1; $i -le 24; $i++) {
