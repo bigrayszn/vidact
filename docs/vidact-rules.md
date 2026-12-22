@@ -84,6 +84,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\br
 step expectations, confirmation prompts for risky actions (`-Trust` skips them),
 notes between tasks, and `-SaveAs name` / `-Replay name` skills.
 
+The one front door for everything is
+`C:\Users\offic\vidact\win\vidact.ps1`. Existing `win.ps1` verbs and
+`agent.ps1` / `jobs.ps1` commands pass straight through (`vidact.ps1 see
+notepad`), and `open <app>`, `inventory`, `do "task"`, `resume`, `skills`,
+`find`, `index`, `sort`, `undo`, `protect`, `care`, `brief`, `daily`, `watch`,
+`voice`, `hotkey`, `remote`, `score` and `stats` add higher-level abilities.
+Use `vidact.ps1 do "<task>" -Dry` to review a plan before it runs, and
+`Ctrl+Alt+Q` / `Ctrl+Alt+P` to stop or pause a running task.
+
 ## Do not
 
 - Do not claim to have clicked or typed without a `vidact` call (or a

@@ -1,6 +1,6 @@
 # Vidact
 
-**Version 1.6.0** · [CHANGELOG.md](CHANGELOG.md)
+**Version 1.6.1** · [CHANGELOG.md](CHANGELOG.md)
 
 **Eyes and hands for any Windows app.** See what a window shows, read it, click
 it, type into it, and let background agents do long jobs without taking over
@@ -181,6 +181,39 @@ Without `-Trust`, risky commands, deletes, purchases, and form submissions ask
 for confirmation first; app opens resolved from Start Menu aliases/shortcuts do
 not.
 
+### `vidact.ps1`: one front door
+
+`vidact.ps1` brings everything together in one command. Existing `win.ps1`
+verbs and `agent.ps1` / `jobs.ps1` commands pass straight through, so every
+existing command keeps working unchanged (`vidact.ps1 see notepad`,
+`vidact.ps1 agent run "..." --bg`, `vidact.ps1 jobs -ListJobs`), and the new
+commands work on top:
+
+| Command | What it does |
+|---|---|
+| `vidact.ps1 open chrome` / `inventory` | open an app, folder or URL; learn installed apps and CLI tools |
+| `vidact.ps1 do "task"` / `resume` | plan (reviewed once), act, verify expected text; `-Model`, `-Planner`, `-Vision`, `-Dry`, `-Trust`, `-SaveAs name`, `-Rewind`, `-Panel`, `-MaxSteps`, `-MaxMinutes` |
+| `vidact.ps1 skills` / `skill name k=v` / `chain a b c` / `record name` / `teach "app" "note"` | replayable skills, recording, and notes |
+| `vidact.ps1 find words` / `index [folder]` / `ask "meaning"` | file search and local semantic index |
+| `vidact.ps1 sort` / `sort go` / `undo` / `protect [path or word]` | preview/apply Downloads sorting by type, one-step undo, protected paths/words |
+| `vidact.ps1 care` / `brief` / `daily 08:00 "task"` / `watch <folder> "task {file}"` | PC care report, brief, daily task, folder watcher |
+| `vidact.ps1 voice` / `hotkey` / `remote` | speech, hotkeys, Telegram |
+| `vidact.ps1 score [model]` / `stats` | run `tests.json` and show pass rates |
+
+While a task runs, hold `Ctrl+Alt+Q` to stop and `Ctrl+Alt+P` to pause so you
+can type a correction. Existing files a `run` command names are backed up
+first (`undo` restores them), risky actions ask first unless `-Trust` is given,
+and tool output lives in `%LOCALAPPDATA%\Vidact\plus`.
+
+```powershell
+vidact.ps1 inventory
+vidact.ps1 open calculator
+vidact.ps1 do "summarize the newest file in C:\VidactTest" -Dry
+vidact.ps1 do "organize my Downloads folder" -SaveAs tidy
+vidact.ps1 skill tidy
+vidact.ps1 sort            # preview only; add "go" to move
+```
+
 ```powershell
 # foreground: streams here, you watch it
 agent.ps1 run "open Notepad and type a shopping list" --fg
@@ -331,6 +364,7 @@ folder to your `PATH`, then the examples below work as written.
 | `WindowCtl.cs` | Win32 calls: list, focus, type, keys, click, capture, OCR capture |
 | `agent.ps1` | agents, subagents, background jobs, job control, task brain |
 | `brain.ps1` | plans, acts, verifies and learns skills; reuses the task brain and win.ps1 |
+| `vidact.ps1` | one front door: pass-through to win.ps1/agent.ps1/jobs.ps1 plus open, do, resume, skills, index/ask, sort/undo, care/brief, watch, voice, score |
 | `kilo-tune.ps1` | inspect or session-tune Kilo's native local model server, verify the router |
 | `setup-local-models.ps1` | wire every Ollama model into Kilo, OpenCode and Freebuff |
 | `full-access.ps1` | allow-all permissions, Vidact instructions, Freebuff skill |

@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.6.1 - 2026-12-22
+
+**`vidact.ps1`: one front door for every Vidact command, installed everywhere.**
+
+### Added
+- **`win/vidact.ps1`** — the single entry point for Vidact. Every existing
+  `win.ps1` verb and `agent.ps1` / `jobs.ps1` command passes straight through
+  unchanged (`vidact.ps1 see notepad`, `vidact.ps1 agent run "..." --bg`).
+  On top of that it adds:
+  - **Open / inventory**: `open <app|folder|url>` uses the task brain's app
+    resolution and remembers ambiguous choices; `inventory` records the
+    installed apps and command-line tools for later tasks.
+  - **Brain**: `do "task"` plans (reviewed once), acts, verifies expected text,
+    and stops with proof; `-Model`, `-Planner`, `-Vision`, `-Dry`, `-Trust`,
+    `-SaveAs`, `-Rewind`, `-Panel`, `-MaxSteps`, `-MaxMinutes`; `resume`
+    continues the last unfinished task. `Ctrl+Alt+Q` stops, `Ctrl+Alt+P` pauses
+    so you can correct it.
+  - **Skills**: `skills`, `skill name key=value`, `chain a b c`, `record name`,
+    `teach "app" "note"` with skill retirement after three failures.
+  - **Files**: `find`, `index [folder]`, `ask "meaning"` (local embeddings),
+    `sort [go]` (preview / move Downloads by type with one-step undo),
+    `undo`, `protect [path or word]`.
+  - **Daily**: `care` (disk/startup/big downloads/duplicates/failed updates),
+    `brief`, `daily HH:mm "task"`, `watch <folder> "task with {file}"`.
+  - **Hands-free**: `voice`, `hotkey`, `remote` (Telegram).
+  - **Proof**: `score [model]` and `stats`.
+  - Safety: risky actions ask first, existing files are backed up before `run`,
+    protected paths/words are refused, and every action is written to an audit
+    log in `%LOCALAPPDATA%\Vidact\plus`.
+- `install.ps1` copies `vidact.ps1`; `full-access.ps1` and
+  `docs/vidact-rules.md` point every client at the front door.
+- **Release refresh**: installed copies (`%USERPROFILE%\.agents\win`,
+  `.agents\mcp`, `.agents\vidact`, `.agents\VIDACT.md`,
+  `%LOCALAPPDATA%\Programs\AgentHands\hands-mcp.js`, Freebuff skill) are
+  refreshed so OpenCode, Kilo Desktop, Freebuff and every local model use the
+  latest version.
+
+---
+
 ## 1.6.0 - 2026-12-22
 
 **A task brain for every agent, and `brain.ps1` to plan, verify and learn.**

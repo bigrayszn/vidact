@@ -171,6 +171,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\br
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\brain.ps1 "..." -Trust
 ```
 
+One front door for everything (`vidact.ps1`; existing verbs pass through, and
+`do "task"`, `resume`, `open <app>`, `inventory`, `skills`, `find`, `sort`,
+`undo`, `protect`, `daily`, `watch`, `voice`, `score`, `stats` are built in):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\vidact.ps1 do "<task>" -Trust
+```
+
+The one front door for every Vidact command is `vidact.ps1`; existing verbs
+pass straight through and `open <app>`, `inventory`, `do "task"`, `resume`,
+`skills`, `find`, `index`, `sort`, `undo`, `protect`, `care`, `brief`, `daily`,
+`watch`, `voice`, `hotkey`, `remote`, `score` and `stats` are built in:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\vidact.ps1 do "task" -Trust
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\offic\vidact\win\vidact.ps1 open calculator
+```
+
 Single-step file tasks and `open <app>` are routed deterministically by the
 Vidact task brain. Look, act, verify. Do not claim a click or keystroke without
 a Vidact call.
@@ -221,6 +239,10 @@ Whole task: `agent.ps1 run "<task>" --bg`, then `agent.ps1 status <id>`.
 File tasks and app opens are handled deterministically by the task brain.
 Planned, verified and learning tasks: `brain.ps1 "<task>"` (add `-Trust` to
 skip confirmation prompts; `-SaveAs name` keeps a replayable skill).
+One front door for everything: `vidact.ps1 <command>` — existing verbs pass
+through, and `do "<task>"`, `resume`, `open <app>`, `inventory`, `skills`,
+`find`, `index`, `sort`, `undo`, `protect`, `daily`, `watch`, `voice`, `score`
+and `stats` are built in (`vidact.ps1 do "<task>" -Trust`).
 
 Never invent coordinates; use a line from `see` or `findtext`. Verify the screen
 after acting and report what changed.

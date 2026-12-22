@@ -5,7 +5,7 @@ for, what was decided, what was built, what was measured, and how every part is
 used. It is written as a specification so the whole system can be rebuilt or
 handed to another agent without losing anything.
 
-Last updated: 2026-12-22 Â· target release: 1.6.0
+Last updated: 2026-12-22 Â· target release: 1.6.1
 
 ---
 
@@ -43,6 +43,7 @@ Four layers, each usable on its own:
 |---|---|---|
 | Hands | `win/win.ps1`, `win/WindowCtl.cs` | Deterministic control of Windows: OCR, click, type, UIA, windows, clipboard, launch, elevate. No model involved. |
 | Agent | `win/agent.ps1` | The decision loop: read screen â†’ one JSON action â†’ execute â†’ verify â†’ repeat. Foreground or hidden background worker. Subagents. |
+| Front door | `win/vidact.ps1` | One command for everything: existing `win.ps1`/`agent.ps1`/`jobs.ps1` commands pass through, plus `open`, `inventory`, `do`, `resume`, skills, file index/search, sort/undo, care/brief, daily, watch, voice/hotkey/remote, score/stats. |
 | MCP server | `mcp/hands-mcp.js` | Makes the hands and the agent available as MCP tools to OpenCode, Kilo Desktop, Claude, or any MCP client. |
 | Kilo native models | `%APPDATA%\Kilo Desktop\plugins\kilo.local-inference\` | GGUFs registered in Kilo's own llama.cpp router â€” no Ollama, no second app. |
 
@@ -200,6 +201,46 @@ single-step file tasks and `open <app>` deterministically.
 Every client (OpenCode, Kilo Desktop, Freebuff) receives this through
 `docs/vidact-rules.md`, the Vidact MCP server, `install.ps1`, `full-access.ps1`
 and `setup-local-models.ps1`.
+
+### 4.6 The front door: `vidact.ps1` (1.6.1)
+
+`win/vidact.ps1` is one entry point for every Vidact command. It reads flags by
+hand so `win.ps1` and `agent.ps1`/`jobs.ps1` arguments pass straight through:
+`vidact.ps1 see notepad`, `vidact.ps1 agent run "..." --bg`,
+`vidact.ps1 jobs -ListJobs`. It dot-sources `agent.ps1` for the same session,
+model, window and task-brain helpers, then adds:
+
+- **Open/inventory**: `open <app|folder|url>` (uses `Resolve-AppTarget`,
+  remembers choices in `choices.csv`), `inventory` writes installed apps and
+  CLI tools to `%LOCALAPPDATA%\Vidact\plus\tools.txt`.
+- **Brain**: `do "<task>"` plans (a second review pass), acts, verifies expected
+  text, and requires proof before `done`; options `-Model`, `-Planner`,
+  `-Vision`, `-Dry`, `-Trust`, `-SaveAs`, `-Rewind`, `-Panel`, `-MaxSteps`,
+  `-MaxMinutes`; `resume` reloads `state.json`. `Ctrl+Alt+Q` stops,
+  `Ctrl+Alt+P` pauses for a typed correction (saved to notes).
+- **Skills**: `skills`, `skill name key=value`, `chain a b c`, `record name`
+  (records clicks by control name only, never typing), `teach "app" "note"`;
+  a skill fails three times and is retired as `.broken`.
+- **Files**: `find`, `index [folder]` (nomic-embed-text vectors), `ask`, `sort`
+  (preview) / `sort go` (move Downloads by type, undo log), `undo`,
+  `protect [path or word]` (default protected words include password managers,
+  banking, wallets, `.ssh`, `%windir%`).
+- **Daily**: `care`, `brief`, `daily HH:mm "task"` (Scheduled Task), `watch
+  <folder> "task with {file}"` (never trusts file names; force `-Trust` off).
+- **Hands-free**: `voice` (System.Speech dictation), `hotkey` (Ctrl+Alt+V / T),
+  `remote` (Telegram with `VIDACT_TG_TOKEN`/`VIDACT_TG_CHAT`; risky steps
+  refused).
+- **Proof**: `score [model]` runs `tests.json` and records verified passes;
+  `stats` summarizes scores and run failures.
+- **Safety**: `Save-Backup` copies existing files a `run` command names (limit
+  200 files / 500 MB) and logs undo rows; `Test-Risky` asks for confirmation
+  unless `-Trust`; `Test-Protected` blocks protected items; `audit.log` records
+  every action.
+- **Release refresh**: `install.ps1` copies `vidact.ps1`; installed copies
+  (`.agents\win`, `.agents\mcp`, `.agents\vidact`, `.agents\VIDACT.md`,
+  `%LOCALAPPDATA%\Programs\AgentHands\hands-mcp.js`, Freebuff AGENTS.md and
+  skill) are refreshed so every client and local model stays on the latest
+  GitHub version.
 
 ### 4.4 Job files
 
@@ -436,7 +477,7 @@ entries are left alone; every changed file is backed up as
 - Every substantial change bumps the version, updates `README.md` and the
   relevant `docs/`, is committed, tagged `vX.Y.Z`, and pushed.
 - Release notes name the new features, not just "fixes".
-- Current history: `v1.6.0` task brain and brain.ps1; `v1.0.0` eyes and hands; `v1.1.0` admin windows and agents;
+- Current history: `v1.6.1` `vidact.ps1` front door; `v1.6.0` task brain and brain.ps1; `v1.0.0` eyes and hands; `v1.1.0` admin windows and agents;
 `v1.3.0` background-safe input and deterministic jobs; `v1.4.0` fast local
 models and the Kilo tuner; `v1.4.6` truthful active window and parallel
 subagents; `v1.4.7` handle-bound actions; `v1.4.8` verb timeouts and compact
