@@ -534,6 +534,454 @@ window back with see/window/uia-text and finish only if the result is visible.
 "@
 }
 
+# ------------------------------------------------------------------ task brain
+# Deterministic helpers that understand a task before and during the model loop.
+# The model still chooses what to do; this layer fills in an argument a small
+# model leaves empty, resolves an app name to a real install, and finishes a
+# file task from verified tool output instead of looping on an empty answer.
+
+function Get-TaskPaths([string]$task) {
+  $out = New-Object System.Collections.ArrayList
+  $t = [string]$task
+  foreach ($m in [regex]::Matches($t, '"([A-Za-z]:\\[^"]+)"')) { [void]$out.Add($m.Groups[1].Value.Trim()) }
+  $tmp = [regex]::Replace($t, '"([A-Za-z]:\\[^"]+)"', ' ')
+  foreach ($m in [regex]::Matches($tmp, '(?<![A-Za-z0-9])[A-Za-z]:\\[^\s''"<>|,;]+')) {
+    [void]$out.Add($m.Value.TrimEnd('.', ',', ';', ':'))
+  }
+  return @($out | Select-Object -Unique)
+}
+
+function Get-TaskGlob([string]$task) {
+  $t = [string]$task
+  $g = [regex]::Match($t, '(?i)(\*\.[A-Za-z0-9]+|\*\.\*)')
+  if ($g.Success) { return $g.Groups[1].Value.ToLowerInvariant() }
+  $e = [regex]::Match($t, '(?i)\b(?:all\s+)?(?:the\s+)?(?:files?\s+with\s+(?:extension|ext)\s+)?([A-Za-z0-9]+)\s+files?\b')
+  if ($e.Success) {
+    $w = $e.Groups[1].Value.ToLowerInvariant()
+    if ($w -eq 'text') { return '*.txt' }
+    if ($w -notin @('the', 'these', 'those', 'some', 'my', 'all', 'any', 'many', 'new', 'old')) { return "*.$w" }
+  }
+  $d = [regex]::Match($t, '(?i)(?<![A-Za-z0-9])\.([A-Za-z0-9]{2,5})\b')
+  if ($d.Success) { return '*.' + $d.Groups[1].Value.ToLowerInvariant() }
+  return ''
+}
+
+function Get-TaskFilePlan([string]$task) {
+  # Read the intent of a file task once. It gives the model a concrete hint and
+  # lets an unambiguous single-step file task run without a wasted model turn.
+  $plan = @{ action = ''; path = ''; path2 = ''; pattern = ''; content = ''; single = $false }
+  $t = [string]$task
+  $paths = @(Get-TaskPaths $t)
+  if ($paths.Count -eq 0) { return $plan }
+  $low = $t.ToLowerInvariant()
+  # A GUI task that names a file path (open in Notepad, type into a dialog) is not a file task.
+  $gui = [bool]($low -match '\b(notepad|typing|press\s+|click\s+|window|browser|web\s*page|spreadsheet|excel|word\s+document)\b' -or $low -match '\btype\s')
+  $fa = ''
+  if ($low -match '\bcopy\b') { $fa = 'copy' }
+  elseif ($low -match '\b(move|rename)\b') { $fa = 'move' }
+  elseif ($low -match '\b(delete|remove|recycle)\b') { $fa = 'delete' }
+  elseif ($low -match '\b(search|find)\b') { $fa = 'search' }
+  elseif ($low -match '\b(list|enumerate|show\s+(?:me\s+)?(?:the\s+)?files|which\s+files|what\s+files)\b') { $fa = 'list' }
+  elseif ((-not $gui) -and $low -match '\b(write|create|save)\b') { $fa = 'write' }
+  elseif ($low -match '\b(read|show|display|summarize|summarise|cat|contents?|what\s+is\s+in)\b') { $fa = 'read' }
+  if (-not $fa) { return $plan }
+
+  $p1 = $paths[0]
+  $p2 = if ($paths.Count -gt 1) { $paths[1] } else { '' }
+  switch ($fa) {
+    'search' {
+      $dir = ''
+      foreach ($p in $paths) { if (Test-Path -LiteralPath $p -PathType Container) { $dir = $p; break } }
+      if (-not $dir) { foreach ($p in $paths) { if (-not [IO.Path]::HasExtension($p.TrimEnd('\'))) { $dir = $p; break } } }
+      if (-not $dir) { $dir = $paths[-1] }
+      $p1 = $dir; $p2 = ''
+    }
+    'list' {
+      $dir = ''
+      foreach ($p in $paths) { if (Test-Path -LiteralPath $p -PathType Container) { $dir = $p; break } }
+      if (-not $dir) { $dir = $paths[0] }
+      $p1 = $dir; $p2 = ''
+    }
+    'read' {
+      if ((Test-Path -LiteralPath $p1 -PathType Container) -and -not [IO.Path]::HasExtension($p1.TrimEnd('\'))) { $fa = 'list'; $p2 = '' }
+    }
+    'write' {
+      foreach ($p in $paths) { if ([IO.Path]::HasExtension($p)) { $p1 = $p } }
+      $p2 = ''
+    }
+  }
+  if ($fa -in @('copy', 'move') -and -not $p2) {
+    $m = [regex]::Match($t, '(?i)\b(?:to|into|destination|over)\s+["'']?([A-Za-z]:\\[^\s"'']+)["'']?')
+    if ($m.Success) { $p2 = $m.Groups[1].Value.TrimEnd('.', ',', ';') }
+  }
+  if ($fa -in @('copy', 'move') -and -not $p2) { $fa = '' }
+  $plan.action = $fa
+  $plan.path = $p1
+  $plan.path2 = $p2
+  if ($fa -eq 'search') { $plan.pattern = Get-TaskGlob $t; if (-not $plan.pattern) { $plan.pattern = '*' } }
+  if ($fa -eq 'write') {
+    $content = ''
+    $q = [regex]::Match($t, '"([^"]+)"|''([^'']+)''')
+    if ($q.Success) { $content = if ($q.Groups[1].Success) { $q.Groups[1].Value } else { $q.Groups[2].Value } }
+    elseif ($low -match '\bwith\s+(?:content|text)\s+(.+)$') { $content = $Matches[1].Trim() }
+    $plan.content = $content
+  }
+  # Single-step: no GUI action verbs outside the file operation itself.
+  $single = -not ($low -match '\b(open|launch|start|run|type|typing|press|click|scroll|window|notepad|browser|excel|word)\b')
+  $plan.single = [bool]$single
+  return $plan
+}
+
+$script:AppAlias = @{
+  'notepad' = 'notepad.exe'; 'calculator' = 'calc.exe'; 'calc' = 'calc.exe'
+  'file explorer' = 'explorer.exe'; 'explorer' = 'explorer.exe'
+  'command prompt' = 'cmd.exe'; 'cmd' = 'cmd.exe'; 'powershell' = 'powershell.exe'
+  'terminal' = 'wt.exe'; 'windows terminal' = 'wt.exe'; 'paint' = 'mspaint.exe'
+  'task manager' = 'taskmgr.exe'; 'control panel' = 'control.exe'
+  'snipping tool' = 'snippingtool.exe'; 'registry editor' = 'regedit.exe'; 'regedit' = 'regedit.exe'
+  'settings' = 'ms-settings:'; 'wordpad' = 'write.exe'
+  'microsoft edge' = 'msedge.exe'; 'edge' = 'msedge.exe'; 'chrome' = 'chrome.exe'
+  'google chrome' = 'chrome.exe'; 'firefox' = 'firefox.exe'; 'mozilla firefox' = 'firefox.exe'
+}
+$script:Shortcuts = $null
+
+function Get-StartShortcuts {
+  # Every Start Menu shortcut, once per worker process. Shortcut names are the
+  # human names a task uses ("ExpressVPN", "Proton VPN", "Calculator").
+  if ($null -ne $script:Shortcuts) { return $script:Shortcuts }
+  $roots = @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs")
+  $list = New-Object System.Collections.ArrayList
+  $seen = @{}
+  foreach ($r in $roots) {
+    if (-not (Test-Path -LiteralPath $r)) { continue }
+    foreach ($f in @(Get-ChildItem -LiteralPath $r -Recurse -Filter *.lnk -ErrorAction SilentlyContinue)) {
+      $stem = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+      if ($stem -match '(?i)(\buninstall|\bunins|\bhelp\b|\breadme\b|\bwebsite\b|\bdocs?\b|\bdiagnostics?\b|\bmanual\b|\blicense\b|\brelease notes\b|\bcommand line\b|\bstartup\b|\bmanage remote\b)') { continue }
+      $k = $stem.ToLowerInvariant()
+      if ($seen.ContainsKey($k)) { continue }
+      $seen[$k] = $true
+      [void]$list.Add([pscustomobject]@{ stem = $stem; full = $f.FullName })
+    }
+  }
+  $script:Shortcuts = @($list)
+  return $script:Shortcuts
+}
+
+function Resolve-AppTarget([string]$name) {
+  # Turn the words a task uses for an app into something Start-Process can run:
+  # a known alias, a Start Menu shortcut, or a packaged-app AppID. A name that
+  # matches several installed apps is reported, never guessed.
+  $raw = ([string]$name).Trim().Trim('"', [char]39)
+  if (-not $raw) { return @{ ok = $false; kind = 'empty'; candidates = @() } }
+  $low = $raw.ToLowerInvariant()
+  if ($low -match '^(https?://|shell:|ms-[a-z]+:|[a-z]+://)' -or $low -match '\\' -or $low -match '\.(exe|bat|cmd|lnk|msc)$') {
+    return @{ ok = $true; target = $raw; arg = ''; display = $raw; kind = 'direct'; candidates = @() }
+  }
+  $low = ($low -replace '^(the|my|a|an)\s+', '').Trim()
+  if ($script:AppAlias.ContainsKey($low)) {
+    return @{ ok = $true; target = $script:AppAlias[$low]; arg = ''; display = $script:AppAlias[$low]; kind = 'alias'; candidates = @() }
+  }
+  $want = ($low -replace '\s+(client|app|application|program|software|tool|browser|editor|viewer|player)$', '').Trim()
+  $words = @($want -split '[^a-z0-9]+' | Where-Object { $_ })
+  $wantCompact = $want -replace '[^a-z0-9]', ''
+  $found = New-Object System.Collections.ArrayList
+  foreach ($s in (Get-StartShortcuts)) {
+    $stem = $s.stem.ToLowerInvariant()
+    $compact = $stem -replace '[^a-z0-9]', ''
+    $score = 0
+    if ($want -and ($stem -eq $want -or ($wantCompact -and $compact -eq $wantCompact))) { $score = 100 }
+    elseif ($words.Count -gt 0 -and @($words | Where-Object { $stem -match ('(?<![a-z0-9])' + [regex]::Escape($_) + '(?![a-z0-9])') }).Count -eq $words.Count) { $score = 80 }
+    elseif ($wantCompact.Length -ge 3 -and $compact -match ('^' + [regex]::Escape($wantCompact))) { $score = 60 }
+    elseif ($want -and $stem -match [regex]::Escape($want)) { $score = 50 }
+    else {
+      $hit = @($words | Where-Object { $_.Length -ge 3 -and $compact.Contains($_) }).Count
+      if ($words.Count -gt 0 -and $hit -eq $words.Count) { $score = 40 }
+    }
+    if ($score -gt 0) { [void]$found.Add([pscustomobject]@{ cmd = $s.full; arg = ''; display = $s.stem; score = $score; kind = 'shortcut' }) }
+  }
+  try {
+    foreach ($a in @(Get-StartApps -ErrorAction SilentlyContinue)) {
+      $n = ([string]$a.Name).Trim()
+      if (-not $n -or -not $a.AppID) { continue }
+      if ($n -match '(?i)(\buninstall|\bunins|\bhelp\b|\breadme\b|\bwebsite\b|\bdocs?\b|\bdiagnostics?\b|\bmanual\b|\blicense\b|\brelease notes\b|\bcommand line\b|\bstartup\b|\bmanage remote\b)') { continue }
+      $nl = $n.ToLowerInvariant()
+      $score = 0
+      if ($want -and $nl -eq $want) { $score = 99 }
+      elseif ($want.Length -ge 3 -and $nl -match [regex]::Escape($want)) { $score = 55 }
+      else {
+        $hit = @($words | Where-Object { $_.Length -ge 3 -and $nl.Contains($_) }).Count
+        if ($words.Count -gt 0 -and $hit -eq $words.Count) { $score = 39 }
+      }
+      if ($score -gt 0) { [void]$found.Add([pscustomobject]@{ cmd = 'explorer.exe'; arg = ('shell:AppsFolder\' + $a.AppID); display = $n; score = $score; kind = 'appid' }) }
+    }
+  } catch { }
+  $uniq = @{}
+  foreach ($m in @($found | Sort-Object @{ Expression = 'score'; Descending = $true }, @{ Expression = 'display'; Ascending = $true })) {
+    $k = $m.display.ToLowerInvariant()
+    if (-not $uniq.ContainsKey($k)) { $uniq[$k] = $m }
+  }
+  $cands = @($uniq.Values | Sort-Object @{ Expression = 'score'; Descending = $true }, @{ Expression = 'display'; Ascending = $true })
+  if ($cands.Count -eq 0) { return @{ ok = $false; kind = 'none'; candidates = @() } }
+  $top = $cands[0]
+  $second = if ($cands.Count -gt 1) { $cands[1] } else { $null }
+  $names = @($cands | ForEach-Object { $_.display })
+  if ($top.score -ge 99 -or -not $second -or $top.score -gt $second.score) {
+    return @{ ok = $true; target = $top.cmd; arg = $top.arg; display = $top.display; kind = $top.kind; candidates = $names }
+  }
+  return @{ ok = $false; kind = 'ambiguous'; candidates = @($names | Sort-Object) }
+}
+
+function Get-TaskFirstClause([string]$task) {
+  $t = ([string]$task).Trim()
+  $t = $t -replace '^(?i)(please\s+)', ''
+  $m = [regex]::Match($t, '(?i)^(?:open|launch|start|run)\s+(.+)$')
+  if (-not $m.Success) { return '' }
+  $rest = $m.Groups[1].Value
+  $rest = ($rest -split '[,;]')[0]
+  $rest = $rest -replace '(?i)\s+and\s+(?:then\s+)?(?:type|click|press|wait|save|read|write|close|check|make|select|enter|go|use|then)\b.*$', ''
+  $rest = $rest -replace '(?i)\s+then\s+.*$', ''
+  $rest = ($rest -split '\.\s')[0]
+  $rest = $rest.Trim().Trim('"', [char]39)
+  $rest = $rest -replace '(?i)^(the\s+|my\s+|a\s+|an\s+)', ''
+  $rest = ($rest -replace '(?i)\s+(app|application|program|client)\s*$', '').Trim()
+  return $rest
+}
+
+function Get-QuotedPhrase([string]$task) {
+  $m = [regex]::Match([string]$task, '"([^"]{2,160})"|''([^'']{2,160})''')
+  if ($m.Success) { if ($m.Groups[1].Success) { return $m.Groups[1].Value } else { return $m.Groups[2].Value } }
+  return ''
+}
+
+function Get-TypedTextFromTask([string]$task) {
+  $q = Get-QuotedPhrase $task
+  if ($q) { return $q }
+  $m = [regex]::Match([string]$task, '(?i)\btype\s+(?:the\s+(?:words?|text|line|phrase)\s*[:\-]?\s*|:\s*)?(.+?)(?=\s*(?:\.\s|\s+then\s+|\s+and\s+(?:then\s+)?(?:read|press|click|save|close|verify|confirm)\b|$))')
+  if ($m.Success) { return $m.Groups[1].Value.Trim().Trim('"', [char]39) }
+  return ''
+}
+
+function Get-KeysFromTask([string]$task) {
+  $m = [regex]::Match([string]$task, '(?i)\b(?:press|hit|send|use)\s+(?:the\s+)?(?:key(?:s)?\s+)?((?:ctrl|alt|shift|win)\s*\+\s*[A-Za-z0-9]+|enter|escape|esc|tab|space|backspace|delete|f\d{1,2}|up|down|left|right|home|end|pageup|pagedown)')
+  if ($m.Success) { return ($m.Groups[1].Value -replace '\s+', '').ToLowerInvariant() }
+  return ''
+}
+
+function Get-ClickPhraseFromTask([string]$task) {
+  $t = [string]$task
+  $m = [regex]::Match($t, '(?i)\b(?:click|press|tap|select|choose)\s+(?:on\s+)?(?:the\s+)?(?:button|link|option|tab|menu|item|control|label)?\s*(?:labeled|labelled|called|named|titled)?\s*["'']([^"'']{1,80})["'']')
+  if ($m.Success) { return $m.Groups[1].Value.Trim() }
+  $m = [regex]::Match($t, '(?i)\b(?:button|label|control|link)\s+(?:labeled|labelled|called|named|titled)?\s*([A-Za-z0-9][A-Za-z0-9 _\-]{1,40}?)(?=\s*(?:,|\.|;|\s+then\b|\s+and\s+(?:then\s+)?(?:read|verify|confirm|wait|check)\b|$))')
+  if ($m.Success) { return $m.Groups[1].Value.Trim() }
+  return ''
+}
+
+function Get-WindowTitleFromTask([string]$task) {
+  $t = [string]$task
+  $m = [regex]::Match($t, '(?i)(?:titled|called|named)\s+["'']?([^"'',.;]+?)(?=\s+(?:is|are|was|were|that|which|to|and|then|in|with|has|contains)\b|[,.;]|$)')
+  if ($m.Success -and $m.Groups[1].Value.Trim()) {
+    $v = $m.Groups[1].Value.Trim()
+    if ($v -notmatch '^(?i)(the|a|an|it|this|that)$') { return $v }
+  }
+  $m = [regex]::Match($t, '(?i)\b(?:in|of|for)\s+the\s+window\s+["'']?([A-Za-z0-9_\-\.]+)')
+  if ($m.Success) { return $m.Groups[1].Value.Trim() }
+  $m = [regex]::Match($t, '(?i)\bwindow\s+["'']([^"'']+)["'']')
+  if ($m.Success) { return $m.Groups[1].Value.Trim() }
+  $q = Get-QuotedPhrase $t
+  if ($q -and $t -match '(?i)\bwindow\b') { return $q }
+  if ($t -match '(?i)\bnotepad\b') { return 'Notepad' }
+  if ($t -match '(?i)\bcalculator\b') { return 'Calculator' }
+  if ($t -match '(?i)\bfile explorer\b') { return 'File Explorer' }
+  return ''
+}
+
+function Get-TaskHints([string]$task, $plan) {
+  $h = ''
+  if ($plan -and $plan.action) {
+    $a = "file_action=$($plan.action), path=`"$($plan.path)`""
+    if ($plan.path2) { $a += ", path2=`"$($plan.path2)`"" }
+    if ($plan.pattern) { $a += ", pattern=`"$($plan.pattern)`"" }
+    if ($plan.content) { $a += ", content=`"$($plan.content)`"" }
+    $h += "TASK HINT: this is a file task; one action=file does it: $a. Do not use see/window/type for files.`n"
+  }
+  if ($task -match '(?i)\b(read|say|list|which|what|who|where|when|count|name|tell|describe|report|check|identify|find out|look at|show me|give me|summarize|summarise|print|output)\b') {
+    $h += "TASK HINT: read-only/report task. After ONE successful read, finish at once with action=none, done=true, answer=<one concrete sentence from the read result>. Never repeat the same read.`n"
+  }
+  return $h
+}
+
+function Get-FileAnswer($plan, [string]$res) {
+  # The honest result sentence for a verified file action, used when the model
+  # does not produce one. It never invents data: it only restates $res.
+  $a = [string]$plan.action
+  $p = [string]$plan.path
+  $flat = (([string]$res) -replace "`r?`n", ' ').Trim()
+  switch ($a) {
+    'search' {
+      if ($flat -match '^No files matching') { return $flat }
+      $lines = @(([string]$res) -split "`r?`n" | Where-Object { $_.Trim() })
+      return ("Found {0} file(s) matching '{1}' in {2}: {3}" -f $lines.Count, $plan.pattern, $p, ($lines -join ', '))
+    }
+    'list' { return ("Files in {0}: {1}" -f $p, $flat) }
+    'read' {
+      $txt = ([string]$res).Trim()
+      if (-not $txt) { return "The file $p is empty." }
+      $excerpt = if ($txt.Length -gt 400) { $txt.Substring(0, 400).TrimEnd() + '...' } else { $txt }
+      return ("Read {0} ({1} chars): {2}" -f $p, $txt.Length, ($excerpt -replace "`r?`n", ' '))
+    }
+    default { return $flat }
+  }
+}
+
+function Get-TaskSavePath([string]$task) {
+  # "save as Test.txt in Documents" / "save it to C:\folder\file.txt" -> the full
+  # destination path, used to reject a premature done and to fill a Save As box.
+  $t = [string]$task
+  $m = [regex]::Match($t, '(?i)\bsave\s+(?:it\s+|this\s+|the\s+file\s+)?(?:as|to)\s+(.+)$')
+  if (-not $m.Success) { return '' }
+  $rest = $m.Groups[1].Value.Trim()
+  $rest = ($rest -split '[.;](?:\s|$)')[0].Trim()
+  $rest = ($rest -split '(?i)\s+(?:and|then)\s+')[0].Trim()
+  $name = ''; $folder = ''
+  $mi = [regex]::Match($rest, '^(.+?)\s+in\s+([A-Za-z0-9 _:\\]+)$')
+  if ($mi.Success) { $name = $mi.Groups[1].Value.Trim(); $folder = $mi.Groups[2].Value.Trim() }
+  else { $name = $rest }
+  $name = $name.Trim().Trim('"', [char]39).Trim()
+  if (-not $name) { return '' }
+  if ($name -match '^[A-Za-z]:\\') { return $name }
+  if (-not $folder) { return '' }
+  if ($folder -match '^[A-Za-z]:\\') { return (Join-Path $folder $name) }
+  $map = @{
+    'documents' = [Environment]::GetFolderPath('MyDocuments')
+    'my documents' = [Environment]::GetFolderPath('MyDocuments')
+    'downloads' = (Join-Path $env:USERPROFILE 'Downloads')
+    'desktop' = [Environment]::GetFolderPath('Desktop')
+    'pictures' = [Environment]::GetFolderPath('MyPictures')
+  }
+  $fl = $folder.Trim().ToLowerInvariant()
+  if ($map.ContainsKey($fl)) { return (Join-Path $map[$fl] $name) }
+  return ''
+}
+
+function Resolve-ActionArgs($d, [string]$task, $plan) {
+  # Fill an action's required field from what the model put elsewhere, or from
+  # the task itself. Returns the same object; validation still checks it after.
+  $act = [string]$d.action
+  $gv = { param($n) if ($d.PSObject.Properties[$n] -and $null -ne $d.$n) { ([string]$d.$n).Trim() } else { '' } }
+  $note = ''
+
+  switch ($act) {
+    'window' {
+      $title = & $gv 'title'
+      if (-not $title) {
+        foreach ($alt in @('word', 'text', 'pattern', 'content')) { if (-not $title) { $title = & $gv $alt } }
+        if (-not $title) { $title = Get-WindowTitleFromTask $task }
+        if ($title) { Set-ModelField $d 'title' $title; $note = "title from task: '$title'" }
+      }
+    }
+    'type' {
+      $text = & $gv 'text'
+      if (-not $text) { foreach ($alt in @('word', 'content')) { if (-not $text) { $text = & $gv $alt } } }
+      if (-not $text) { $text = Get-TypedTextFromTask $task }
+      if ($text) { Set-ModelField $d 'text' $text; if (-not $note) { $note = 'text from task' } }
+    }
+    'keys' {
+      $key = & $gv 'key'
+      if (-not $key) { foreach ($alt in @('text', 'word')) { if (-not $key) { $key = & $gv $alt } } }
+      if (-not $key) { $key = Get-KeysFromTask $task }
+      if ($key) { Set-ModelField $d 'key' ($key -replace '\s+', '') }
+    }
+    'find' {
+      $word = & $gv 'word'
+      if (-not $word) { foreach ($alt in @('text', 'pattern', 'title')) { if (-not $word) { $word = & $gv $alt } } }
+      if (-not $word) { $word = Get-QuotedPhrase $task }
+      if ($word) { Set-ModelField $d 'word' $word }
+    }
+    'click' {
+      $word = & $gv 'word'
+      if (-not $word) { foreach ($alt in @('text', 'pattern', 'title')) { if (-not $word) { $word = & $gv $alt } } }
+      if (-not $word) { $word = Get-ClickPhraseFromTask $task }
+      if (-not $word) { $word = Get-QuotedPhrase $task }
+      if ($word) { Set-ModelField $d 'word' $word }
+    }
+    'uia' {
+      $word = & $gv 'word'
+      if (-not $word) { foreach ($alt in @('text', 'pattern', 'title')) { if (-not $word) { $word = & $gv $alt } } }
+      if (-not $word) { $word = Get-ClickPhraseFromTask $task }
+      if ($word) { Set-ModelField $d 'word' $word }
+    }
+    'launch' {
+      $text = & $gv 'text'
+      if (-not $text) { foreach ($alt in @('word', 'title', 'path', 'content')) { if (-not $text) { $text = & $gv $alt } } }
+      if (-not $text) { $text = Get-TaskFirstClause $task }
+      if ($text) {
+        $res = Resolve-AppTarget $text
+        if ($res.ok) {
+          Set-ModelField $d 'text' $res.target
+          if ($res.arg) { Set-ModelField $d '_launch_arg' $res.arg }
+          if ($res.target -ne $text) { $note = "launch resolved '$text' -> '$($res.target)'" } else { $note = "launch '$text'" }
+        } elseif ($res.kind -eq 'ambiguous') {
+          $top = @($res.candidates | Select-Object -First 12)
+          throw ("ambiguous app name '{0}': it matches {1}. Name the one you want explicitly (for example: open ExpressVPN)." -f $text, ($top -join ', '))
+        } else {
+          Set-ModelField $d 'text' $text
+        }
+      }
+    }
+    'file' {
+      $fa = ((& $gv 'file_action')).ToLowerInvariant()
+      $p1 = & $gv 'path'
+      $p2 = & $gv 'path2'
+      $pat = & $gv 'pattern'
+      $con = & $gv 'content'
+      if ($plan -and $plan.action) {
+        if (-not $fa) { $fa = [string]$plan.action }
+        if (-not $p1) { $p1 = [string]$plan.path }
+        if (-not $p2) { $p2 = [string]$plan.path2 }
+        if (-not $pat) { $pat = [string]$plan.pattern }
+        if (-not $con) { $con = [string]$plan.content }
+      }
+      if ($fa -notin @('list', 'search', 'read', 'write', 'copy', 'move', 'delete')) {
+        $ip = Get-TaskFilePlan $task
+        if ($ip.action) {
+          $fa = [string]$ip.action
+          if (-not $p1) { $p1 = [string]$ip.path }
+          if (-not $p2) { $p2 = [string]$ip.path2 }
+          if (-not $pat) { $pat = [string]$ip.pattern }
+          if (-not $con) { $con = [string]$ip.content }
+        }
+      }
+      $tp = @(Get-TaskPaths $task)
+      if (-not $p1) {
+        if ($tp.Count -gt 0) { $p1 = $tp[0] }
+        elseif (-not [string]::IsNullOrWhiteSpace((& $gv 'title'))) { $p1 = & $gv 'title' }
+      }
+      if (-not $p2 -and $tp.Count -gt 1) { $p2 = $tp[1] }
+      if (-not $pat) { $pat = Get-TaskGlob $task }
+      if (-not $con -and $fa -eq 'write') { $con = Get-QuotedPhrase $task }
+      if ($fa -eq 'read' -and $p1 -and (Test-Path -LiteralPath $p1 -PathType Container)) { $fa = 'list' }
+      if ($fa -eq 'search' -and -not $pat) { $pat = '*' }
+      if ($fa -in @('copy', 'move') -and -not $p2) {
+        $mm = [regex]::Match($task, '(?i)\b(?:to|into|destination|over)\s+["'']?([A-Za-z]:\\[^\s"'']+)["'']?')
+        if ($mm.Success) { $p2 = $mm.Groups[1].Value.TrimEnd('.', ',', ';') }
+      }
+      if ($fa) { Set-ModelField $d 'file_action' $fa }
+      if ($p1) { Set-ModelField $d 'path' $p1 }
+      if ($p2) { Set-ModelField $d 'path2' $p2 }
+      if ($pat) { Set-ModelField $d 'pattern' $pat }
+      if ($con) { Set-ModelField $d 'content' $con }
+      if ($fa -and $p1) {
+        $extra = ''
+        if ($pat) { $extra += " pattern=$pat" }
+        if ($p2) { $extra += " -> $p2" }
+        $note = "file $fa $p1$extra"
+      }
+    }
+  }
+  if ($note) { Set-ModelField $d '_note' $note }
+  return $d
+}
+
 # ------------------------------------------------------------------ worker
 function Invoke-AgentWorker([string]$id) {
   try { $meta = Read-Meta $id }
@@ -564,6 +1012,21 @@ function Invoke-AgentWorker([string]$id) {
     # messages): the worker is hidden AND the target windows are never focused.
     $bgMode = ($meta.mode -eq 'background') -or ($meta.bg -eq $true)
     $system = Get-SystemPrompt
+    # Task brain: understand an unambiguous file task or an "open <app>" task up
+    # front, give the model a concrete hint, and remember what was planned.
+    $plan = Get-TaskFilePlan $meta.task
+    $launchPhrase = ''
+    if (-not $plan.action -and $meta.task -notmatch '[A-Za-z]:\\') { $launchPhrase = Get-TaskFirstClause $meta.task }
+    $launchPlan = $null
+    if ($launchPhrase) {
+      $lp = Resolve-AppTarget $launchPhrase
+      if ($lp.ok -or $lp.kind -eq 'ambiguous') { $launchPlan = $lp }
+      else { $launchPlan = @{ ok = $true; target = $launchPhrase; arg = ''; display = $launchPhrase; kind = 'literal'; candidates = @() } }
+    }
+    $hint = Get-TaskHints $meta.task $plan
+    $savePath = Get-TaskSavePath $meta.task
+    $saveStage = 0
+    $planUsed = $false; $planDone = $false; $planResult = ''; $launchRouted = $false; $lastResultForCtx = ''
     $history = New-Object System.Collections.ArrayList
     $title = ''
     $workHwnd = ''
@@ -587,38 +1050,95 @@ $fileNudges = 0
     $screenCacheKey = ''
     $screenDirty = $true
     for ($step = 1; $step -le $maxSteps; $step++) {
-      $sKey = "$workHwnd|$title"
-      if (-not $screenDirty -and $screenCache -and $screenCacheKey -eq $sKey) {
-        $screen = $screenCache
+      $saveStageAct = ($saveStage -ge 1 -and $saveStage -le 3)
+      $skipScreen = ($saveStageAct -or ($plan.action -and $plan.single -and -not $planUsed) -or
+                     ($plan.action -eq 'read' -and $plan.single -and $planDone) -or
+                     ($launchPlan -and -not $launchRouted))
+      if ($skipScreen) {
+        $screen = 'SCREEN: (not needed this turn; the hint and LAST RESULT below have what matters)'
       } else {
-        $screen = Get-ScreenContext $title $workHwnd
-        if ($workHwnd -and $screen -like 'SCREEN: (unavailable*') {
-          # The working window was closed or replaced. Forget the dead handle and
-          # look at the desktop instead of repeating an impossible read.
-          $workHwnd = ''; $title = ''
-          $screen = Get-ScreenContext '' ''
-          $sKey = "$workHwnd|$title"
+        $sKey = "$workHwnd|$title"
+        if (-not $screenDirty -and $screenCache -and $screenCacheKey -eq $sKey) {
+          $screen = $screenCache
+        } else {
+          $screen = Get-ScreenContext $title $workHwnd
+          if ($workHwnd -and $screen -like 'SCREEN: (unavailable*') {
+            # The working window was closed or replaced. Forget the dead handle and
+            # look at the desktop instead of repeating an impossible read.
+            $workHwnd = ''; $title = ''
+            $screen = Get-ScreenContext '' ''
+            $sKey = "$workHwnd|$title"
+          }
+          $screenCache = $screen; $screenCacheKey = $sKey; $screenDirty = $false
         }
-        $screenCache = $screen; $screenCacheKey = $sKey; $screenDirty = $false
       }
       $active = Get-ActiveTitle
       $activeLine = if ($active) { "ACTIVE WINDOW: $active`n`n" } else { '' }
-      $ctx = "TASK: $($meta.task)`n`n$activeLine" + "SCREEN:`n$screen`n`nRECENT ACTIONS:`n" + (($history | Select-Object -Last 5) -join "`n")
+      $ctx = "TASK: $($meta.task)`n`n$activeLine$hint" + "SCREEN:`n$screen`n`nRECENT ACTIONS:`n" + (($history | Select-Object -Last 5) -join "`n")
+      if ($lastResultForCtx) { $ctx += "`n`nLAST RESULT:`n$lastResultForCtx" }
+      if ($savePath -and -not (Test-Path -LiteralPath $savePath)) {
+        $ctx += "`n`nSAVE REQUIREMENT: the task also says to save the file as '$savePath'. That file does not exist yet, so the task is NOT finished. If the working window is a Save As dialog, type the full path '$savePath' into the File name box and press enter; otherwise press ctrl+s first. Finish only after the file exists."
+      }
       if ($sameCount -ge 2) { $ctx += "`n`nNOTE: you repeated '$lastSig' $sameCount times. Stop repeating it: act on the window you already read next, or (only if the result is verified on screen) finish with done=true and answer=<verified result>." }
       if ($verifiedText) { $ctx += "`n`nVERIFIED READBACK: the working window now contains '$verifiedText'. Finish now: action=none, done=true, answer=<one sentence saying the text is present>." }
       elseif ($lastTypedText) { $ctx += "`n`nPENDING VERIFY: '$lastTypedText' was already typed and win.ps1 reported verified=yes. Next, read the same window back with see/window/uia-text. Do not type the same text again unless that readback shows it is absent." }
       # Near the end, a small model keeps working and never answers. Say it plainly.
       $left = $maxSteps - $step + 1
       if ($left -le 3 -and -not $verifiedText) { $ctx += "`n`nNOTE: $left turn(s) left. If the task is done and verified, answer now: done=true, answer=<result>." }
-      $d = Invoke-Model $engine $model $system $ctx
+      $autoNote = ''
+      if ($saveStageAct) {
+        # Deterministic save pipeline, used when the model answers "done" before
+        # the required file exists: ctrl+s -> type the full destination path ->
+        # enter, each step verified against disk.
+        if ($saveStage -eq 1) {
+          $d = [pscustomobject]@{ thought = 'save plan: press ctrl+s'; answer = ''; done = $false; action = 'keys'; key = 'ctrl+s' }
+          $autoNote = '    (save plan: press ctrl+s)'
+        } elseif ($saveStage -eq 2) {
+          $d = [pscustomobject]@{ thought = "save plan: type $savePath"; answer = ''; done = $false; action = 'type'; text = $savePath }
+          $autoNote = "    (save plan: type '$savePath' into the Save As dialog)"
+        } else {
+          $d = [pscustomobject]@{ thought = 'save plan: press enter'; answer = ''; done = $false; action = 'keys'; key = 'enter' }
+          $autoNote = '    (save plan: press enter to confirm the save)'
+        }
+      } elseif ($plan.action -and $plan.single -and -not $planUsed) {
+        # Unambiguous single-step file task: run the file action directly instead
+        # of letting a small model pick see/window/find for a file path.
+        $planUsed = $true
+        $d = [pscustomobject]@{ thought = "plan: file $($plan.action) $($plan.path)"; answer = ''; done = $false; action = 'file'; file_action = $plan.action; path = $plan.path; path2 = $plan.path2; pattern = $plan.pattern; content = $plan.content }
+        $pp = if ($plan.pattern) { " pattern=$($plan.pattern)" } else { '' }
+        $autoNote = "    (task plan: file $($plan.action) '$($plan.path)'$pp)"
+      } elseif ($launchPlan -and -not $launchRouted) {
+        # "open <app>" as the first step: resolve the name once and launch it.
+        $launchRouted = $true
+        if (-not $launchPlan.ok -and $launchPlan.kind -eq 'ambiguous') {
+          $top = @($launchPlan.candidates | Select-Object -First 12)
+          throw ("ambiguous app name '{0}': it matches {1}. Name the one you want explicitly (for example: open ExpressVPN)." -f $launchPhrase, ($top -join ', '))
+        }
+        $d = [pscustomobject]@{ thought = "open $($launchPlan.display)"; answer = ''; done = $false; action = 'launch'; text = $launchPlan.target }
+        if ($launchPlan.arg) { Set-ModelField $d '_launch_arg' $launchPlan.arg }
+        $lpa = if ($launchPlan.arg) { ' ' + $launchPlan.arg } else { '' }
+        $autoNote = "    (task plan: launch '$launchPhrase' -> '$($launchPlan.target)'$lpa)"
+      } else {
+        $d = Invoke-Model $engine $model $system $ctx
+      }
       $meta.steps = $step; Write-Meta $meta
       & $log ("[{0}] step {1}: {2} {3}" -f $id, $step, $d.action, $(if ($d.done) { '(done)' } else { '' }))
       & $log ("    thought: {0}" -f $d.thought)
+      if ($autoNote) { & $log $autoNote }
 
       $ans = ''
       if ($d.PSObject.Properties['answer'] -and $d.answer) { $ans = ([string]$d.answer).Trim() }
       $thoughtTxt = ''
       if ($d.PSObject.Properties['thought'] -and $d.thought) { $thoughtTxt = ([string]$d.thought).Trim() }
+      # A read plan gets exactly one model turn to summarize the file content
+      # that was just read. If it does not answer (or wastes the turn on another
+      # action), finish with the verified file content instead of looping.
+      if ($planDone -and $plan.action -eq 'read' -and $plan.single) {
+        if ($ans) { $finish = $ans; break }
+        $finish = Get-FileAnswer $plan $planResult
+        & $log '    (read plan: model did not answer; finished with verified file content)'
+        break
+      }
       # A result sentence hiding in `thought` counts only when it reads like a
       # result (not "task complete" or "I will now...") and a read backs it.
       # Small models put correct read-only answers there; accepting them when
@@ -635,8 +1155,22 @@ $fileNudges = 0
       $lastActionEntry = if ($actionEntries.Count) { $actionEntries[-1] } else { '' }
       $lastWasRead = [bool]($lastActionEntry -match '^- (see|window|uia-text|find) ')
       if ($d.done) {
-        if ($ans) { $finish = $ans; break }
+        if ($ans) {
+          if ($savePath -and -not (Test-Path -LiteralPath $savePath)) {
+            & $log "    (done rejected: task says save as '$savePath', but that file does not exist yet)"
+            [void]$history.Add("- invalid: NOT finished. The task also says to save the file as '$savePath'. Use action=keys key=ctrl+s to open Save As, then type the full path '$savePath' into the File name box and press enter. Finish only when the file exists.")
+            if ($saveStage -eq 0) { $saveStage = 1 }
+            continue
+          }
+          $finish = $ans; break
+        }
         if ($thoughtConcrete -and ($lastWasRead -or $readOnlyTask -or $verifiedText)) {
+          if ($savePath -and -not (Test-Path -LiteralPath $savePath)) {
+            & $log "    (done rejected: save requirement not met yet)"
+            [void]$history.Add("- invalid: NOT finished. Save the file as '$savePath' first: action=keys key=ctrl+s, then type '$savePath' into the File name box and press enter.")
+            if ($saveStage -eq 0) { $saveStage = 1 }
+            continue
+          }
           $finish = $thoughtTxt
           & $log '    (done with no answer; accepted the concrete thought as the result)'
           break
@@ -646,7 +1180,15 @@ $fileNudges = 0
         continue
       }
       if ($d.action -eq 'none') {
-        if ($ans) { $finish = $ans; break }
+        if ($ans) {
+          if ($savePath -and -not (Test-Path -LiteralPath $savePath)) {
+            & $log "    (none rejected: task says save as '$savePath', but that file does not exist yet)"
+            [void]$history.Add("- invalid: NOT finished. The task also says to save the file as '$savePath'. Use action=keys key=ctrl+s to open Save As, then type the full path '$savePath' into the File name box and press enter. Finish only when the file exists.")
+            if ($saveStage -eq 0) { $saveStage = 1 }
+            continue
+          }
+          $finish = $ans; break
+        }
         # Read-only task answered straight from context (no action yet) counts
         # too; otherwise give one nudge to move the sentence into `answer`.
         if ($thoughtConcrete -and ($lastWasRead -or ($readOnlyTask -and $actionEntries.Count -ge 1 -and $noneNoAnswer -ge 1))) {
@@ -678,6 +1220,17 @@ $fileNudges = 0
       if ($d.action -eq 'window' -and [string]::IsNullOrWhiteSpace([string]$d.title)) {
         $tm = [regex]::Match([string]$meta.task, "(?i)(?:titled|called|named)\s+'?([^'\.,;]+)'?")
         if ($tm.Success) { Set-ModelField $d 'title' $tm.Groups[1].Value.Trim() }
+      }
+
+      # Fill any required field the model left empty from its own other fields
+      # or from the task text; resolve app names; infer file action/path/pattern.
+      $d = Resolve-ActionArgs $d $meta.task $plan
+      if ($d.PSObject.Properties['_note'] -and $d._note) { & $log ("    ({0})" -f $d._note) }
+      # In a bound Save As dialog, the filename box must get the full destination
+      # path, not the document text the model saw in the task.
+      if ($d.action -eq 'type' -and $savePath -and -not (Test-Path -LiteralPath $savePath) -and $title -match '(?i)\bsave\b') {
+        Set-ModelField $d 'text' $savePath
+        & $log "    (Save As dialog is bound: typing the full path '$savePath')"
       }
 
       # Conditional arguments are not in the JSON schema (it is shared by every
@@ -809,14 +1362,31 @@ if ($d.action -eq 'file' -and $d.file_action -in @('copy','move')) {
               }
             }
         }
-        'keys'      { $a = @('keys', $target, $d.key); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
+        'keys'      {
+            $kb = if ("$($d.key)" -match '(?i)^(ctrl\+s|ctrl\+shift\+s)$') { Get-WindowSnapshot } else { $null }
+            $a = @('keys', $target, $d.key); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000
+            # Ctrl+S often opens a Save As dialog as a new window. Bind it so the
+            # next turn reads and fills the dialog instead of the old window.
+            if ($kb -and $r.ok) {
+              $nw = Get-NewWindow $kb 4000
+              if ($nw -and $nw.hwnd -and $nw.hwnd -ne $workHwnd) {
+                $workHwnd = $nw.hwnd; $title = $nw.title
+                $r.out += " newwindow=$($nw.hwnd) title='$($nw.title)'"
+                $screenDirty = $true
+              }
+            }
+          }
         'wait'      { Start-Sleep -Milliseconds ([int]$(if ($d.ms) { $d.ms } else { 500 })); $r = @{ ok = $true; out = 'waited' } }
         'uia'       { $a = @('uia-click', $target, $d.word); if ($bgMode) { $a += '--bg' }; $r = Invoke-Win $a 30000 }
         'uia-text'  { $r = Invoke-Win @('uia-text', $target) 30000 }
         'launch'    {
             try {
               $before = Get-WindowSnapshot
-              $p = Start-Process $d.text -PassThru
+              $lt = [string]$d.text
+              $larg = if ($d.PSObject.Properties['_launch_arg']) { [string]$d._launch_arg } else { '' }
+              if ($lt -match '^shell:AppsFolder\\') { $larg = $lt; $lt = 'explorer.exe' }
+              if ($larg) { $p = Start-Process $lt -ArgumentList $larg -PassThru }
+              else { $p = Start-Process $lt -PassThru }
               $r = @{ ok = $true; out = "launched $($d.text) pid=$($p.Id)" }
               $lw = Get-NewWindow $before 10000
               if (-not $lw) { $lw = Get-LaunchedWindow $p.Id 3000 }
@@ -897,14 +1467,21 @@ if (-not $fc -and $d.text) { $fc = [string]$d.text }
         default     { $r = @{ ok = $false; out = ''; err = "unknown action $($d.action)" } }
       }
       $res = if ($r.ok) { $r.out } else { 'ERR: ' + $r.err }
-      $argtxt = (@($d.word, $d.text, $d.key, $d.title) | Where-Object { $_ }) -join ' '
+      $argtxt = if ($d.action -eq 'file') { ("{0} {1} {2}" -f $d.file_action, $d.path, $d.pattern).Trim() } else { (@($d.word, $d.text, $d.key, $d.title) | Where-Object { $_ }) -join ' ' }
       # The fresh screen is already in the next turn's context. Keeping whole
       # screen dumps in the history only bloats the prompt and slows the model,
-      # so store the first line of a read and a short result for everything else.
+      # so store the first line of a screen read and a short result for other
+      # actions. A file result keeps more: it is the data the model must answer from.
       $histRes = $res
-      if ($d.action -in @('see','window','uia-text','file')) { $histRes = ($res -split "`r?`n")[0] }
-      if ($histRes.Length -gt 240) { $histRes = $histRes.Substring(0, 240) + '...' }
+      if ($d.action -in @('see','window','uia-text')) { $histRes = ($res -split "`r?`n")[0] }
+      $histMax = if ($d.action -eq 'file') { 700 } else { 240 }
+      if ($histRes.Length -gt $histMax) { $histRes = $histRes.Substring(0, $histMax) + '...' }
       [void]$history.Add(("- {0} {1} => {2}" -f $d.action, $argtxt, ($histRes -replace "`r?`n", ' ')))
+      if ($d.action -in @('see', 'window')) { $lastResultForCtx = '' }
+      else {
+        $lastResultForCtx = [string]$res
+        if ($lastResultForCtx.Length -gt 1500) { $lastResultForCtx = $lastResultForCtx.Substring(0, 1500) + '...' }
+      }
 # After a successful file action, if the model doesn't finish, nudge it
       if ($d.action -eq 'file' -and $r.ok) {
         $fileNudges++
@@ -918,6 +1495,48 @@ if (-not $fc -and $d.text) { $fc = [string]$d.text }
         continue
       }
       & $log ("    -> {0}" -f (($res -replace "`r?`n", ' ')))
+      # Deterministic save pipeline: advance only on a successful action and
+      # finish the moment the required file is on disk.
+      if ($saveStageAct) {
+        if ($r.ok) {
+          if ($savePath) {
+            for ($w = 0; $w -lt 8; $w++) {
+              if (Test-Path -LiteralPath $savePath) { break }
+              Start-Sleep -Milliseconds 250
+            }
+          }
+          if ($savePath -and (Test-Path -LiteralPath $savePath)) {
+            $finish = "Saved the text to '$savePath'."
+            & $log "    (save plan complete: '$savePath' now exists on disk)"
+            break
+          }
+          if ($saveStage -eq 1) {
+            if ($title -match '(?i)\bsave\b|save as|另存') { $saveStage = 2 }
+            else {
+              $saveStage = 0
+              [void]$history.Add("- invalid: ctrl+s did not open a Save As dialog. Open the save dialog and save as '$savePath'.")
+            }
+          } elseif ($saveStage -eq 2) { $saveStage = 3 }
+          else {
+            # Enter did not produce the file (dialog still open or path rejected).
+            if ($title -match '(?i)\bsave\b|save as|另存') { $saveStage = 2 }
+            else { $saveStage = 0 }
+          }
+        } else {
+          $saveStage = 0
+        }
+      }
+      # A planned single-step file action: reads get one summary turn from the
+      # model; every other file action already produced its own answer sentence.
+      if ($d.action -eq 'file' -and $r.ok -and $plan.single -and $planUsed) {
+        if ($plan.action -eq 'read') {
+          $planDone = $true; $planResult = [string]$r.out
+        } else {
+          $finish = Get-FileAnswer $plan ([string]$r.out)
+          & $log "    (file plan complete; answer from verified result)"
+          break
+        }
+      }
       if ($d.action -eq 'type' -and $r.ok -and $r.out -match 'verified=yes') {
         $lastTypedText = [string]$d.text
         $lastTypedKey = "$title|$($d.text)"
@@ -937,7 +1556,12 @@ if (-not $fc -and $d.text) { $fc = [string]$d.text }
       if ($autoVerifiedText) { $verifiedText = $autoVerifiedText }
     }
     if (-not $finish) {
-      throw "incomplete: no verified answer in $maxSteps step(s)"
+      if ($planDone -and $plan.action -eq 'read' -and $plan.single -and $planResult) {
+        $finish = Get-FileAnswer $plan $planResult
+        & $log '    (no summary turn left: finished with verified file content)'
+      } else {
+        throw "incomplete: no verified answer in $maxSteps step(s)"
+      }
     }
     $meta.status = 'done'; $meta.result = $finish; $meta.finished = (Get-Date).ToString('o'); Write-Meta $meta
     (([ordered]@{ id = $id; status = 'done'; result = $finish; steps = $meta.steps }) | ConvertTo-Json) | Set-Content (Join-Path (JobDir $id) 'result.json') -Encoding UTF8
