@@ -325,6 +325,42 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\win\full-access.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\win\setup-local-models.ps1 -DryRun
 ```
 
+## Shared core for every local model (main branch, not in 1.6.1 yet)
+
+`win\vidact-core.ps1` is one shared pair of hands for every local model. It
+runs one shared MCP server that OpenCode, Kilo and Freebuff all use. It keeps
+one tool registry, shared memory and skills, and its own cursor. It pauses
+when you use the keyboard or mouse, and `Ctrl+Alt+Q` stops it. Shared data
+lives in `%LOCALAPPDATA%\Vidact\shared`.
+
+| Flag | What it does |
+|---|---|
+| `-Connect` | add the server to OpenCode, Kilo and Freebuff (backup first) |
+| `-Serve` | run the MCP server (your apps start it themselves) |
+| `-Scan` | rebuild the tool registry |
+| `-Test` | check that the server answers |
+| `-Bench` | time one process per action against one kept-open session |
+| `-Cursor` | show the Vidact cursor |
+| `-Resume` | allow actions again after `Ctrl+Alt+Q` |
+| `-Release` | run all tests, then publish to GitHub after you click Yes |
+
+Three helper scripts in the repo root:
+
+| File | Purpose |
+|---|---|
+| `fix-agents.ps1` | find why a local model only talks: check Ollama, models and config files. `-Model ollama/qwen3:8b` also runs a real OpenCode task. `-FixContext` sets the Ollama context to 16 384 (restart Ollama after it). Changes nothing unless you ask. Writes `agent-report.txt`. |
+| `install-skills.ps1` | install shared agent skills: `choose-tool`, `open-apps`, `manage-files`, `pc-health`, `use-screen`, `get-tool`, `make-skill`. OpenCode and Kilo read `~\.agents\skills`; Freebuff gets a copy. Existing skills are never overwritten. Add `-Vidact "C:\path\to\vidact\win"` if Vidact lives elsewhere. |
+| `verify-agents.ps1` | check that OpenCode, Kilo, Freebuff, the Vidact MCP server and Ollama work. It runs a real OpenCode task that must write a file to disk. It prints PASS/FAIL for each check. Paths in the script point to `C:\Users\offic`; change them on another PC. |
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\vidact-core.ps1 -Connect
+powershell -NoProfile -ExecutionPolicy Bypass -File .\win\vidact-core.ps1 -Test
+.\install-skills.ps1
+.\verify-agents.ps1
+.\fix-agents.ps1 -Model ollama/qwen3:8b
+.\fix-agents.ps1 -FixContext
+```
+
 ## Requirements
 
 * Windows 10 or 11.
@@ -365,9 +401,13 @@ folder to your `PATH`, then the examples below work as written.
 | `agent.ps1` | agents, subagents, background jobs, job control, task brain |
 | `brain.ps1` | plans, acts, verifies and learns skills; reuses the task brain and win.ps1 |
 | `vidact.ps1` | one front door: pass-through to win.ps1/agent.ps1/jobs.ps1 plus open, do, resume, skills, index/ask, sort/undo, care/brief, watch, voice, score |
+| `win\vidact-core.ps1` | one shared MCP server for OpenCode, Kilo and Freebuff: tool registry, shared memory and skills, own cursor, auto-pause, stop (main branch, not in 1.6.1 yet) |
 | `kilo-tune.ps1` | inspect or session-tune Kilo's native local model server, verify the router |
 | `setup-local-models.ps1` | wire every Ollama model into Kilo, OpenCode and Freebuff |
 | `full-access.ps1` | allow-all permissions, Vidact instructions, Freebuff skill |
+| `fix-agents.ps1` | find why a local model only talks: check Ollama, models and config files; `-Model` runs a real OpenCode task; `-FixContext` sets the Ollama context (main only) |
+| `install-skills.ps1` | install shared agent skills into `~\.agents\skills` and Freebuff; never overwrites existing skills (main only) |
+| `verify-agents.ps1` | check that OpenCode, Kilo, Freebuff, Vidact MCP and Ollama work; PASS/FAIL report (main only) |
 | `jobs.ps1` | deterministic verb-step jobs: foreground/background, parallel subagents |
 | `app-demo.ps1` | the Explorer and Notepad demos |
 | `selftest.ps1` | 19 checks on real windows |
