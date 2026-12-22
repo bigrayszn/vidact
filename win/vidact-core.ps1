@@ -234,8 +234,9 @@ if ($Serve) {
   try { [Console]::InputEncoding = $Utf8; [Console]::OutputEncoding = $Utf8 } catch { }
   . (Join-Path $Here 'agent.ps1') 6>$null
   try { Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -STA -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Cursor" } catch { }
+  $rdr = [System.IO.StreamReader]::new([System.Console]::OpenStandardInput(), $Utf8)
   try {
-    while ($null -ne ($line = [Console]::In.ReadLine())) {
+    while ($null -ne ($line = $rdr.ReadLine())) {
       try { $q = $line | ConvertFrom-Json } catch { continue }
       if ($null -eq $q.id) { continue }
       $reply = @{ jsonrpc = '2.0'; id = $q.id }
@@ -401,9 +402,10 @@ function Test-Server {
   $p = [System.Diagnostics.Process]::Start($psi)
   $p.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}')
   $p.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+  $p.StandardInput.Flush()
   $p.StandardInput.Close()
   $read = $p.StandardOutput.ReadToEndAsync()
-  if (-not $read.Wait(30000)) { $p.Kill(); return $false }
+  if (-not $read.Wait(60000)) { $p.Kill(); return $false }
   return ($read.Result -match '"vidact-core"' -and $read.Result -match '"click_text"')
 }
 

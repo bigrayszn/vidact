@@ -214,7 +214,7 @@ foreach ($entry in $checks) {
                 }
             }
         }
-        if ($limits.Count -gt 0) { Say "         model limits (first 6): $($limits | Select-Object -First 6 -join '; ')" }
+        if ($limits.Count -gt 0) { Say "         model limits (first 6): $(($limits | Select-Object -First 6) -join '; ')" }
         if (Has-Prop $cfg 'compaction') { Say "         compaction: $($cfg.compaction | ConvertTo-Json -Compress)" }
         if (Test-Path -LiteralPath "$f.bak-fullaccess") { Say '         changed by full-access.ps1 (backup is beside it)' }
     }

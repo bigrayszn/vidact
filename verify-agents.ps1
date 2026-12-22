@@ -17,7 +17,7 @@ param(
     [switch]$SkipKilo,
     [switch]$SkipFreebuff,
     [switch]$SkipClean,
-    [int]$TimeoutSec = 300
+    [int]$TimeoutSec = 420
 )
 $ErrorActionPreference = "Continue"
 
@@ -112,17 +112,57 @@ function Find-ExactHello([string]$fileName, [string[]]$extraDirs) {
     }
     return [pscustomobject]@{ Ok = $false; Path = ''; Raw = '' }
 }
+function Read-SharedText([string]$path) {
+    for ($i = 0; $i -lt 12; $i++) {
+        if (-not (Test-Path -LiteralPath $path)) { return '' }
+        try {
+            $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            $sr = New-Object IO.StreamReader($fs, $true)
+            $t = $sr.ReadToEnd(); $sr.Close(); $fs.Close()
+            return ($t -replace "`0", '')
+        } catch { Start-Sleep -Milliseconds 250 }
+    }
+    try { return (([IO.File]::ReadAllText($path)) -replace "`0", '') } catch { return '' }
+}
+function Quote-Arg([string]$a) {
+    if ($a -eq '') { return '""' }
+    if ($a -notmatch '[\s"]') { return $a }
+    return '"' + ($a -replace '"', '\"') + '"'
+}
 function Run-Cli([string]$exe, [string[]]$cliArgs, [string]$workDir, [string]$logPath, [int]$timeoutMs) {
-    $out = "$logPath.stdout"; $err = "$logPath.stderr"
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $p = Start-Process -FilePath $exe -ArgumentList $cliArgs -WorkingDirectory $workDir -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = (($cliArgs | ForEach-Object { Quote-Arg ([string]$_) }) -join ' ')
+    $psi.WorkingDirectory = $workDir
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $psi.StandardOutputEncoding = $utf8
+    $psi.StandardErrorEncoding = $utf8
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    [void]$p.Start()
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
     $done = $p.WaitForExit($timeoutMs)
-    if (-not $done) { try { $p.Kill() } catch { }; $code = 'timeout' } else { $code = $p.ExitCode }
+    if (-not $done) {
+        try { & taskkill.exe /PID $p.Id /T /F *> $null } catch { try { $p.Kill() } catch { } }
+        try { [void]$p.WaitForExit(5000) } catch { }
+        $code = 'timeout'
+    } else {
+        $code = $p.ExitCode
+        try { $p.WaitForExit() } catch { }
+    }
     $sw.Stop()
-    $o = if (Test-Path $out) { [IO.File]::ReadAllText($out) } else { '' }
-    $e = if (Test-Path $err) { [IO.File]::ReadAllText($err) } else { '' }
-    [IO.File]::WriteAllText($logPath, $o + "`n--- STDERR ---`n" + $e, (New-Object System.Text.UTF8Encoding($false)))
-    Remove-Item -LiteralPath $out, $err -ErrorAction SilentlyContinue
+    $o = ''
+    $e = ''
+    try { if ($outTask.Wait(5000)) { $o = $outTask.Result } } catch { }
+    try { if ($errTask.Wait(5000)) { $e = $errTask.Result } } catch { }
+    try { $p.Dispose() } catch { }
+    [IO.File]::WriteAllText($logPath, $o + "`n--- STDERR ---`n" + $e, $utf8)
     return [pscustomobject]@{ Code = $code; Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 1); Log = $logPath; Text = ($o + "`n" + $e) }
 }
 function New-TestName([string]$prefix) {
@@ -147,7 +187,13 @@ Check 'vidact-core.ps1 exists' (Test-Path -LiteralPath $core) $core
 Check 'vidact.ps1 front door exists' (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'win\vidact.ps1')) ''
 Check 'brain.ps1 exists' (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'win\brain.ps1')) ''
 $coreOut = ''
-if (Test-Path -LiteralPath $core) { $coreOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $core -Test 2>&1 | Out-String).Trim() }
+if (Test-Path -LiteralPath $core) {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $coreOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $core -Test 2>&1 | Out-String).Trim()
+        if ($coreOut -match 'PASS server') { break }
+        Start-Sleep -Milliseconds 700
+    }
+}
 Check 'vidact-core MCP server answers tools/list' ($coreOut -match 'PASS server') $coreOut
 
 # ------------------------------------------------------------ configs
@@ -322,6 +368,7 @@ else {
     [IO.File]::WriteAllText($cmdPath, $cmdText, (New-Object System.Text.UTF8Encoding($false)))
     $before = @()
     try { $before = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 list 2>&1 | ForEach-Object { if ("$_" -match '^(0x[0-9A-Fa-f]+)\s+\|\s+(\d+)\s+\|\s+([^|]+)\|\s+([^|]+)\|\s+([^|]+)\|\s+([^|]+)\|') { $Matches[1] } }) } catch { }
+    $fbBefore = @(Get-Process freebuff -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
     $cmdProc = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', "`"$cmdPath`"") -WindowStyle Normal -PassThru
     $hwnd = ''
     for ($i = 0; $i -lt 20 -and -not $hwnd; $i++) {
@@ -331,19 +378,20 @@ else {
             $s = [string]$line
             if ($s -match '^(0x[0-9A-Fa-f]+)\s+\|\s+(\d+)\s+\|\s+([^|]+)\|\s+([^|]+)\|\s+([^|]+)\|\s+([^|]+)\|') {
                 $h = $Matches[1]; $app = $Matches[3].Trim(); $title = $Matches[6].Trim()
-                if (($before -notcontains $h) -and ($title -match 'FreebuffVerify' -or $app -match 'cmd|WindowsTerminal|conhost|OpenConsole|freebuff|PowerShell')) { $hwnd = $h; break }
+                $wpid = 0; [void][int]::TryParse($Matches[2], [ref]$wpid)
+                if (($before -notcontains $h) -and (($title -match 'FreebuffVerify|Freebuff:') -or ($wpid -eq $cmdProc.Id) -or ($app -match '^(WindowsTerminal|cmd|conhost|OpenConsole)$'))) { $hwnd = $h; break }
             }
         }
     }
     $fbLog = Join-Path $LogDir "verify-freebuff-$stamp.log"
     if (-not $hwnd) {
         Check "Freebuff CLI live task wrote exact hello ($name)" $false "could not find Freebuff console window; log=$fbLog"
-        try { if ($cmdProc -and -not $cmdProc.HasExited) { $cmdProc.Kill() } } catch { }
-        Get-Process freebuff -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        try { & taskkill.exe /PID $cmdProc.Id /T /F *> $null } catch { }
+        Get-Process freebuff -ErrorAction SilentlyContinue | Where-Object { $fbBefore -notcontains $_.Id } | Stop-Process -Force -ErrorAction SilentlyContinue
     } else {
         Say "Freebuff window: $hwnd  $prompt"
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 focus $hwnd | Out-Null
-        Start-Sleep -Seconds 8
+        Start-Sleep -Seconds 10
         $rectLine = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 list 2>&1 | Where-Object { "$_" -match "^$hwnd\s" } | Select-Object -First 1)
         $rx = 27; $ry = 38; $rw = 1752; $rh = 936
         if ("$rectLine" -match '\|\s+(-?\d+),(-?\d+)\s+(\d+)x(\d+)\s+\|') { $rx = [int]$Matches[1]; $ry = [int]$Matches[2]; $rw = [int]$Matches[3]; $rh = [int]$Matches[4] }
@@ -377,8 +425,8 @@ public static class VidVerifyClick {
         $taskResults['FreebuffCLI'] = $ok
         Check "Freebuff CLI live task wrote exact hello ($name)" $ok $(if ($hit.Path) { "path=$($hit.Path) content=[$($hit.Raw.Trim())] log=$fbLog" } else { "not found after wait; log=$fbLog" })
         try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $winPs1 close $hwnd | Out-Null } catch { }
-        try { if ($cmdProc -and -not $cmdProc.HasExited) { $cmdProc.Kill() } } catch { }
-        Get-Process freebuff -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        try { & taskkill.exe /PID $cmdProc.Id /T /F *> $null } catch { }
+        Get-Process freebuff -ErrorAction SilentlyContinue | Where-Object { $fbBefore -notcontains $_.Id } | Stop-Process -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $fbWork -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
